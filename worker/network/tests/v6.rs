@@ -1892,14 +1892,32 @@ fn what_the_host_sends_a_machine_here_arrives_at_its_tap() {
 
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
-fn what_the_host_sends_a_machine_elsewhere_is_wrapped_to_its_worker() {
+fn the_host_reaches_no_machine_on_another_worker() {
     let mut kernel = Kernel::new();
-    let source = address(FAR);
-    for (machine, worker) in [(REMOTE, OTHER_WORKER), (MOVED, NEW_WORKER)] {
-        let sent = from_the_host(source, global(machine), v6::TCP, &tcp(443, 40000));
-        let run = kernel.sent_by_this_host(&sent);
-        wrapped_to(&run, worker, wrapped::NORMAL);
-        assert_eq!(run.packet, sent);
+    let before = kernel.counted(reason::NO_ROUTE);
+    let mut sent_to_another = 0;
+    for source in [address(FAR), global(GATEWAY)] {
+        for machine in [REMOTE, MOVED, FOREIGN_REMOTE] {
+            let sent = from_the_host(source, global(machine), v6::TCP, &tcp(443, 40000));
+            let run = kernel.sent_by_this_host(&sent);
+            // Nothing goes to the tunnel: the worker there takes only what
+            // a machine sent a machine, and would drop it unseen from here.
+            assert_eq!(run.action, DROPPED);
+            assert_eq!(
+                run.trace,
+                Trace {
+                    action: DROPPED as u32,
+                    reason: reason::NO_ROUTE,
+                    ..Trace::default()
+                }
+            );
+            assert_eq!(run.packet, sent, "a frame dropped is not rewritten");
+            sent_to_another += 1;
+        }
+    }
+    assert_eq!(kernel.counted(reason::NO_ROUTE), before + sent_to_another);
+    for machine in [REMOTE, MOVED, FOREIGN_REMOTE] {
+        assert_eq!(kernel.seen(machine), None);
     }
 }
 
