@@ -33,9 +33,9 @@ pub use naming::{
     all_ready as names_devices_ready, device as names_device, ready as names_device_ready,
 };
 pub use network::{
-    Carried, Counted, DEVICE, FABRIC_TUNNEL, FoundTap, HardwareLooked, HardwareWanted, Ipv6Written,
-    Marks, Network, OwnBounds, TUNNEL, connections_of, keep_the_hardware, seed_own_openings,
-    sweep_own_openings,
+    Carried, Counted, DEVICE, Due6, FABRIC_TUNNEL, FoundTap, HardwareLooked, HardwareWanted,
+    Ipv6Written, Marks, Network, OwnBounds, TUNNEL, connections_of, keep_the_hardware,
+    seed_own_openings, sweep_own_openings,
 };
 pub use programs::programs;
 pub use single_node::{
