@@ -23,11 +23,19 @@ fn decide(ctx: &TcContext, config: &Config, config6: &Config6) -> Decision {
         return Decision::Drop(Reason::Short);
     };
     // No machine's packet for another comes this way: each goes from tap to
-    // tap or through the tunnel. So an address under the prefix that is not
-    // the gateway's own is borne here only by a packet from outside that
-    // lies about where it is from.
+    // tap or through the tunnel. So a machine's address is borne here only
+    // by a packet from outside that lies about where it is from, and it is
+    // dropped. A machine's address is one the maps have a net for, and only
+    // such a one is a peer of its network to a machine, so no other needs
+    // dropping: any other address under the prefix is the outside's like
+    // every address beyond it. Where the prefix is the outside card's own
+    // link, the link's router and its other hosts have theirs under it, and
+    // what they send a machine is let through or not by the host's own
+    // rules for what comes from outside, before it comes here.
     if v6::within(&config6.prefix, &ip.source)
-        && !same(&ip.source, &v6::global(&config6.prefix, config.gateway))
+        && let Some(from) = v6::embedded(&ip.source)
+        && !same(&from, &config.gateway)
+        && maps::net(from).is_some()
     {
         return Decision::Drop(Reason::MachinesAddressFromOutside);
     }

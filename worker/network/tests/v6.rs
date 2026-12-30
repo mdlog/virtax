@@ -1950,12 +1950,15 @@ fn a_machines_address_from_the_hosts_side_is_no_machines() {
     let mut kernel = Kernel::new();
     let neighbour = global(NEIGHBOUR);
     for source in [
+        // A machine of the receiver's network here, and the receiver's own.
         global(SENDER),
-        global(REMOTE),
         global(NEIGHBOUR),
-        global(NOBODY),
-        address("fd5a:172b:1::1"),
-        address("fd5a:172b:1::"),
+        // One of its network on another worker, and one that moved.
+        global(REMOTE),
+        global(MOVED),
+        // Those of another network, here and elsewhere.
+        global(FOREIGN),
+        global(FOREIGN_REMOTE),
     ] {
         for destination in [neighbour, global(REMOTE), address(FAR)] {
             let sent = from_the_host(source, destination, v6::TCP, &tcp(443, 40000));
@@ -1965,6 +1968,52 @@ fn a_machines_address_from_the_hosts_side_is_no_machines() {
         }
     }
     assert_eq!(kernel.seen(NEIGHBOUR), None);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn an_address_under_the_prefix_that_is_no_machines_is_the_outsides() {
+    let mut kernel = Kernel::new();
+    let neighbour = global(NEIGHBOUR);
+    // Where the prefix is the outside card's own link: the link's router,
+    // the address every router of it answers to, an address a host of it
+    // made for itself, and one made as a machine's is that no machine of
+    // the cluster has.
+    for source in [
+        address("fd5a:172b:1::1"),
+        address("fd5a:172b:1::"),
+        address("fd5a:172b:1:0:1c2f:8a11:9d0e:77aa"),
+        global(NOBODY),
+    ] {
+        // What the router says of a packet too big for its way on is from
+        // its own address on the link.
+        let mut too_big = vec![0, 0, 0x05, 0x00];
+        too_big.extend_from_slice(&ipv6(
+            neighbour,
+            address(FAR),
+            v6::TCP,
+            63,
+            &tcp(40000, 443),
+        ));
+        for sent in [
+            from_the_host(source, neighbour, v6::TCP, &tcp(443, 40000)),
+            from_the_host(
+                source,
+                neighbour,
+                v6::ICMP6,
+                &icmp6(&source, &neighbour, kind::TOO_BIG, 0, &too_big),
+            ),
+        ] {
+            let run = kernel.sent_by_this_host(&sent);
+            redirected(&run, NEIGHBOURS_TAP);
+            delivered(&run, &sent, NEIGHBOUR, 0);
+        }
+        // It reaches a machine here as the outside does, and no other.
+        for destination in [global(REMOTE), global(NOBODY), address(FAR)] {
+            let sent = from_the_host(source, destination, v6::TCP, &tcp(443, 40000));
+            dropped(&kernel.sent_by_this_host(&sent), reason::NO_ROUTE);
+        }
+    }
 }
 
 #[test]
@@ -2384,9 +2433,10 @@ const ISOLATION: &[Shown] = &[
         ],
     ),
     (
-        "Nothing from the host's side bears a machine's address, and the host reaches only machines here",
+        "Nothing from the host's side bears a machine's address, whatever else under the prefix is the outside's, and the host reaches only machines here",
         shown_by![
             a_machines_address_from_the_hosts_side_is_no_machines,
+            an_address_under_the_prefix_that_is_no_machines_is_the_outsides,
             the_host_reaches_no_machine_on_another_worker,
             what_the_host_sends_to_no_machine_has_no_route,
         ],
