@@ -54,6 +54,22 @@ const NOBODY: Address = [10, 64, 9, 9];
 const NETWORK: u64 = 1;
 const OTHER_NETWORK: u64 = 2;
 
+/// What the worker tells every program, with tracing on: each says in the
+/// trace what it did with a frame, and takes what a test says the tunnel
+/// said of one.
+const TRACED: Config = Config {
+    gateway: GATEWAY,
+    mask: [255, 192, 0, 0],
+    this: THIS_HOST,
+    underlay: THIS_HOST,
+    tunnel: TUNNEL,
+    device: DEVICE,
+    mtu: MTU,
+    servers: 0,
+    flags: flags::TRACE,
+    name_servers: [[0; 4]; MOST_NAME_SERVERS],
+};
+
 /// What a worker given the prefix and an outside card tells the programs.
 const ON: Config6 = Config6 {
     prefix: PREFIX,
@@ -226,21 +242,7 @@ impl Kernel {
     }
 
     fn fill(&mut self) {
-        let config = Config {
-            gateway: GATEWAY,
-            mask: [255, 192, 0, 0],
-            this: THIS_HOST,
-            underlay: THIS_HOST,
-            tunnel: TUNNEL,
-            device: DEVICE,
-            mtu: MTU,
-            servers: 0,
-            flags: flags::TRACE,
-            name_servers: [[0; 4]; MOST_NAME_SERVERS],
-        };
-        self.array(names::CONFIG)
-            .set(0, &config, 0)
-            .expect("config");
+        self.config(&TRACED);
         self.ipv6(&ON);
 
         let mut taps = self.hash::<u32, Tap>(names::TAPS);
@@ -296,6 +298,10 @@ impl Kernel {
     fn array<V: Pod>(&mut self, name: &str) -> Array<&mut MapData, V> {
         Array::try_from(self.ebpf.map_mut(name).expect("the map is in the object"))
             .expect("the map is an array")
+    }
+
+    fn config(&mut self, config: &Config) {
+        self.array(names::CONFIG).set(0, config, 0).expect("config");
     }
 
     /// Tells the programs that carry IPv6 `config6`.
@@ -651,6 +657,22 @@ fn from_the_host(source: Address6, destination: Address6, next: u8, payload: &[u
         ETHERNET_IPV6,
         &ipv6(source, destination, next, v6::HOP_LIMIT - 1, payload),
     )
+}
+
+/// What a worker elsewhere wraps of a machine's: the frame as the machine
+/// `by` sent it to the gateway, its hop limit lowered at the tap there.
+fn wrapped_from(by: Address, source: Address6, destination: Address6, payload: &[u8]) -> Vec<u8> {
+    frame(
+        hardware(GATEWAY),
+        hardware(by),
+        ETHERNET_IPV6,
+        &ipv6(source, destination, v6::TCP, v6::HOP_LIMIT - 1, payload),
+    )
+}
+
+/// A TCP segment the machine at `by` elsewhere sends the machine at `to`.
+fn from_elsewhere(by: Address, to: Address) -> Vec<u8> {
+    wrapped_from(by, global(by), global(to), &tcp(40000, 443))
 }
 
 fn echo_from_the_sender(destination: Address6) -> Vec<u8> {
@@ -2062,4 +2084,212 @@ fn each_drop_is_counted_under_its_reason() {
     wanted[reason::HOP_LIMIT as usize] += 1;
     wanted[reason::OTHER_NETWORK as usize] += 1;
     assert_eq!(kernel.counts(), wanted);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_a_machine_elsewhere_sends_a_machine_here_arrives_at_its_tap() {
+    let mut kernel = Kernel::new();
+    let source = global(REMOTE);
+    let neighbour = global(NEIGHBOUR);
+    let echo = frame(
+        hardware(GATEWAY),
+        hardware(REMOTE),
+        ETHERNET_IPV6,
+        &ipv6(
+            source,
+            neighbour,
+            v6::ICMP6,
+            v6::HOP_LIMIT - 1,
+            &echo(&source, &neighbour, kind::ECHO_REQUEST),
+        ),
+    );
+    // Wrapped by the worker the sender is on, or sent on by the one the
+    // receiver was on before it moved here.
+    for (wrapper, wrapping) in [
+        (OTHER_WORKER, wrapped::NORMAL),
+        (NEW_WORKER, wrapped::SENT_ON),
+    ] {
+        for sent in [&echo, &from_elsewhere(REMOTE, NEIGHBOUR)] {
+            let run = kernel.sent_by_another_host(sent, wrapper, wrapping);
+            redirected(&run, NEIGHBOURS_TAP);
+            // The gateway where it was wrapped was the router between the
+            // two, and lowered the hop limit there.
+            delivered(&run, sent, NEIGHBOUR, 0);
+        }
+    }
+    assert!(
+        kernel.seen(NEIGHBOUR).is_some(),
+        "the neighbour is seen to be sent to"
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_no_worker_wrapped_is_not_taken() {
+    let mut kernel = Kernel::new();
+    let sent = from_elsewhere(REMOTE, NEIGHBOUR);
+    for wrapper in [
+        // No host of the cluster, an ingress node, this host itself, and no
+        // address at all.
+        [192, 168, 0, 99],
+        INGRESS,
+        THIS_HOST,
+        [0; 4],
+    ] {
+        for wrapping in [wrapped::NORMAL, wrapped::SENT_ON, wrapped::PUBLIC] {
+            let run = kernel.sent_by_another_host(&sent, wrapper, wrapping);
+            dropped(&run, reason::UNKNOWN_SOURCE);
+            assert_eq!(run.packet, sent, "a frame dropped is not rewritten");
+        }
+    }
+    assert_eq!(kernel.seen(NEIGHBOUR), None);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_no_tunnel_carried_is_not_taken() {
+    let mut kernel = Kernel::new();
+    // With tracing off the program asks the kernel what the tunnel said of
+    // the frame, which is nothing of a frame no tunnel carried; and it
+    // writes no trace, so the count says why.
+    kernel.config(&Config { flags: 0, ..TRACED });
+    let before = kernel.counted(reason::NOT_WRAPPED);
+    let sent = from_elsewhere(REMOTE, NEIGHBOUR);
+    let run = kernel.sent_by_another_host(&sent, OTHER_WORKER, wrapped::NORMAL);
+    assert_eq!(run.action, DROPPED);
+    assert_eq!(run.trace, UNTOUCHED);
+    assert_eq!(run.packet, sent);
+    assert_eq!(kernel.counted(reason::NOT_WRAPPED), before + 1);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn only_what_was_wrapped_as_between_machines_is_taken() {
+    let mut kernel = Kernel::new();
+    let sent = from_elsewhere(REMOTE, NEIGHBOUR);
+    for wrapping in [
+        wrapped::PUBLIC,
+        wrapped::LEFT,
+        wrapped::SCOPED,
+        wrapped::SCOPED_SENT_ON,
+        wrapped::FABRIC,
+        0,
+        8,
+        u32::MAX,
+    ] {
+        let run = kernel.sent_by_another_host(&sent, OTHER_WORKER, wrapping);
+        dropped(&run, reason::NOT_IPV4);
+        assert_eq!(run.packet, sent, "a frame dropped is not rewritten");
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machine_of_another_network_is_not_reached_from_elsewhere() {
+    let mut kernel = Kernel::new();
+    for (by, to) in [
+        (FOREIGN_REMOTE, NEIGHBOUR),
+        (REMOTE, FOREIGN),
+        (FOREIGN_REMOTE, MOVED),
+    ] {
+        for wrapping in [wrapped::NORMAL, wrapped::SENT_ON] {
+            let run = kernel.sent_by_another_host(&from_elsewhere(by, to), OTHER_WORKER, wrapping);
+            dropped(&run, reason::OTHER_NETWORK);
+        }
+    }
+    // Two machines of the other network reach each other.
+    let sent = from_elsewhere(FOREIGN_REMOTE, FOREIGN);
+    redirected(
+        &kernel.sent_by_another_host(&sent, OTHER_WORKER, wrapped::NORMAL),
+        OTHER_NETWORK_TAP,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_is_not_from_a_machine_for_a_machine_has_no_route_from_elsewhere() {
+    let mut kernel = Kernel::new();
+    let neighbour = global(NEIGHBOUR);
+    for source in [
+        address(FAR),
+        global(GATEWAY),
+        global(NOBODY),
+        v6::link_local(REMOTE),
+        v6::UNSPECIFIED,
+        address("fd5a:172b:1::1"),
+        // A machine's identifier under another prefix.
+        address("fd5a:172b:2::aff:fe40:4"),
+    ] {
+        let sent = wrapped_from(REMOTE, source, neighbour, &tcp(40000, 443));
+        let run = kernel.sent_by_another_host(&sent, OTHER_WORKER, wrapped::NORMAL);
+        dropped(&run, reason::NO_ROUTE);
+        assert_eq!(run.packet, sent, "a frame dropped is not rewritten");
+    }
+    for destination in [
+        address(FAR),
+        global(GATEWAY),
+        global(NOBODY),
+        v6::link_local(NEIGHBOUR),
+        address("fd5a:172b:1::1"),
+        address("fd5a:172b:2::aff:fe40:3"),
+        address("ff02::1"),
+    ] {
+        let sent = wrapped_from(REMOTE, global(REMOTE), destination, &tcp(40000, 443));
+        for wrapping in [wrapped::NORMAL, wrapped::SENT_ON] {
+            dropped(
+                &kernel.sent_by_another_host(&sent, OTHER_WORKER, wrapping),
+                reason::NO_ROUTE,
+            );
+        }
+    }
+    assert_eq!(kernel.seen(NEIGHBOUR), None);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_packet_for_a_machine_that_moved_is_sent_on_once() {
+    let mut kernel = Kernel::new();
+    let sent = from_elsewhere(REMOTE, MOVED);
+    let run = kernel.sent_by_another_host(&sent, OTHER_WORKER, wrapped::NORMAL);
+    wrapped_to(&run, NEW_WORKER, wrapped::SENT_ON);
+    assert_eq!(run.packet, sent, "it is sent on as it came");
+    // What was sent on already goes nowhere from a worker the machine is
+    // not on: two workers that each think it on the other pass it once.
+    dropped(
+        &kernel.sent_by_another_host(&sent, OTHER_WORKER, wrapped::SENT_ON),
+        reason::SENT_ON_TWICE,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_wrapped_frame_cut_short_is_dropped_as_short() {
+    let mut kernel = Kernel::new();
+    let whole = from_elsewhere(REMOTE, NEIGHBOUR);
+    let mut context = SkBuff::default();
+    context.cb[0] = u32::from_be_bytes(OTHER_WORKER);
+    context.cb[1] = wrapped::NORMAL;
+    for length in [ETHERNET, ETHERNET + 8, CARRIED - 1] {
+        match kernel.tried(Program::FromOtherHosts, &whole[..length], &context) {
+            Ok(run) => dropped(&run, reason::SHORT),
+            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+                eprintln!(
+                    "this kernel's test runner takes no IPv6 frame of {length} bytes ({error}): not tried here"
+                );
+            }
+            Err(error) => panic!("BPF_PROG_TEST_RUN: {error}"),
+        }
+    }
+    let mut another_version = whole.clone();
+    another_version[ETHERNET] = 0x45;
+    dropped(
+        &kernel.sent_by_another_host(&another_version, OTHER_WORKER, wrapped::NORMAL),
+        reason::SHORT,
+    );
+    // A packet that ends with its header is whole.
+    redirected(
+        &kernel.sent_by_another_host(&whole[..CARRIED], OTHER_WORKER, wrapped::NORMAL),
+        NEIGHBOURS_TAP,
+    );
 }
