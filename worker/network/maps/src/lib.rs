@@ -454,6 +454,13 @@ pub mod names {
     /// goes on advertising to; a guest that makes another address never
     /// hears of a router and stays on IPv4.
     pub const ASKED6: &str = "VIRTAX_ASKED6";
+    /// On a worker: the IPv6 prefixes no machine reaches by way of the
+    /// outside, whatever the host's routes say: [`v6::NEVER`](super::v6::NEVER),
+    /// those the operator names, and the link of every global address the
+    /// outside card holds, where the cluster's other nodes are even when
+    /// the card reaches them through its router. An address under the
+    /// cluster's own prefix is a machine's, and is never looked up here.
+    pub const NEVER6: &str = "VIRTAX_NEVER6";
     pub const SINGLE_NODE_CONFIG: &str = "VIRTAX_SINGLE_NODE_CONFIG";
     pub const SINGLE_NODE_PORTS: &str = "VIRTAX_SINGLE_NODE_PORTS";
     pub const NETS: &str = "VIRTAX_NETS";
@@ -563,6 +570,7 @@ pub mod most {
     pub const LEFT: u32 = 65_536;
     pub const BY_NODES: u32 = 1_048_576;
     pub const WIDE: u32 = 1_024;
+    pub const NEVER6: u32 = 256;
     pub const SCOPES: u32 = 4_096;
     pub const RANGES: u32 = 4_096;
     pub const NAMES_DEVICES: u32 = 4_096;
