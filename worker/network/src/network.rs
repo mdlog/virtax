@@ -22,17 +22,19 @@ use crate::here::{self, Nodes, Watch};
 use crate::netlink::{AddressChanges, Change, Kind, Netlink, Route6};
 use crate::system;
 use crate::{
-    CardName, ConnectedRoute, Connections, Edge, Endpoint, Error, HostKind, Ipv6, Ipv6Outside,
-    NetRoute, OutsideFlow, Place, Position, PublicFlow, ReplyRoute, Routes, Scope, Settings,
-    TapName, Vni,
+    Block6, CardName, ConnectedRoute, Connections, Edge, Endpoint, Error, HostKind, Ipv6,
+    Ipv6Outside, NetRoute, OutsideFlow, Place, Position, PublicFlow, ReplyRoute, Routes, Scope,
+    Settings, TapName, Vni,
 };
 use crate::{advertise, announce, boundary, naming, outside};
 
 pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
+/// How many of an address's first bits say the link it is on, over IPv6.
+const LINK6: u8 = 64;
 pub const FABRIC_TUNNEL: &str = "virtax-net-fab";
 
-const MAPS: [&str; 42] = [
+const MAPS: [&str; 43] = [
     names::NAMES_DEVICES,
     names::NAMES_SCOPES,
     names::NETS,
@@ -75,6 +77,7 @@ const MAPS: [&str; 42] = [
     names::SEGMENTS,
     names::CONFIG6,
     names::ASKED6,
+    names::NEVER6,
 ];
 /// Every map of the worker's programs that keeps a machine's connections,
 /// by the machine's address in its key: a machine that goes leaves no
@@ -244,6 +247,9 @@ pub struct Network {
     /// Whether the host's address and routes for IPv6 could not be kept at
     /// the last try: said once, and once more when they are kept again.
     ipv6_unkept: bool,
+    /// Whether the blocks no machine reaches over IPv6 could not be brought
+    /// to the card's addresses at the last look, and that was said.
+    never6_unkept: bool,
     /// The cluster's machines on this worker, where they have their own
     /// addresses on the card's link: each has a route by the worker's
     /// device and is answered for on the card. None until the first apply
@@ -547,6 +553,14 @@ impl Network {
         {
             return Err(Error::NoCardForDirect);
         }
+        if let Some(ipv6) = &settings.ipv6
+            && ipv6.never.len() > Ipv6::MOST_NEVER
+        {
+            return Err(Error::TooManyNever6 {
+                named: ipv6.never.len(),
+                most: Ipv6::MOST_NEVER,
+            });
+        }
         let held = hold_the_pins(&settings.pins)?;
         // A record of the machines' own openings not pinned yet is made by
         // this load: a build before kept none, and what it noted is taken
@@ -656,6 +670,7 @@ impl Network {
             ipv6,
             card6: None,
             ipv6_unkept: false,
+            never6_unkept: false,
             here6: None,
             published6: BTreeSet::new(),
             said6: BTreeMap::new(),
@@ -1249,7 +1264,8 @@ impl Network {
 
     /// Sets IPv6 up in the order that leaves nothing open half way: the
     /// host's table first, which lets nothing in to a machine that it did
-    /// not ask for; then what the programs read; then the programs at the
+    /// not ask for; then the blocks no machine reaches by way of the
+    /// outside, and what the programs read; then the programs at the
     /// worker's own devices, each before the one that carries IPv4 there.
     fn carry_ipv6(&mut self) -> Result<(), Error> {
         let Some(ipv6) = self.ipv6.clone() else {
@@ -1265,6 +1281,7 @@ impl Network {
                 .collect(),
         };
         outside::keep6(&ipv6, DEVICE, &self.published6)?;
+        self.bring_never6()?;
         self.configure6()?;
         let path = self.settings.pins.join(TAPS6);
         std::fs::create_dir_all(&path).map_err(|source| Error::File {
@@ -1585,6 +1602,146 @@ impl Network {
         self.configure6()?;
         self.settle_ipv6_on_the_host();
         Ok(())
+    }
+
+    /// Keeps the blocks no machine reaches over IPv6 by way of the outside
+    /// where the programs read them ([`names::NEVER6`]), whatever the
+    /// host's routes say: the ones every cluster has
+    /// ([`maps::v6::NEVER`]), the ones the operator names, and the link of
+    /// every address the card holds that reaches further than the link, as
+    /// its first 64 bits. The cluster's other nodes are on those links,
+    /// also where the card holds its address alone (/128) and reaches them
+    /// through its router, and what a machine sent them would arrive as
+    /// the worker's own.
+    ///
+    /// The map is brought to these and no other. What it holds beside them
+    /// an earlier run put there, for a block no longer named or an address
+    /// the card no longer holds: it goes once what is new is in, so that
+    /// no block is open meanwhile, and first only where both do not fit.
+    /// A block that is named, or that every cluster has, never goes for an
+    /// address of the card's that went.
+    ///
+    /// Where the machines have their own addresses on the card's link, the
+    /// card's link is the machines' prefix: the programs ask whether an
+    /// address is a machine's before they ask this, so a machine reaches
+    /// the machines there and nothing else of the link.
+    fn bring_never6(&mut self) -> Result<(), Error> {
+        let Some(ipv6) = &self.ipv6 else {
+            return Ok(());
+        };
+        let mut wanted: BTreeSet<Block6> = maps::v6::NEVER
+            .iter()
+            .map(|(address, length)| Block6::of(Ipv6Addr::from(*address), *length))
+            .chain(ipv6.never.iter().copied())
+            .collect();
+        let links: BTreeSet<Block6> = match self.card6() {
+            Some(card) => self
+                .netlink
+                .beyond_the_link6(card)?
+                .into_iter()
+                .map(|address| Block6::of(address, LINK6))
+                .collect(),
+            None => BTreeSet::new(),
+        };
+        let mut left_out = Vec::new();
+        for link in links {
+            if wanted.contains(&link) || wanted.len() < maps::most::NEVER6 as usize {
+                wanted.insert(link);
+            } else {
+                left_out.push(link.to_string());
+            }
+        }
+        let failed = |source| Error::Map {
+            name: names::NEVER6,
+            source,
+        };
+        let key = |block: &Block6| Key::new(u32::from(block.prefix()), block.address().octets());
+        let map = self
+            .ebpf
+            .map_mut(names::NEVER6)
+            .ok_or(Error::NoMap(names::NEVER6))?;
+        let mut never: LpmTrie<&mut MapData, maps::v6::Address6, u8> =
+            LpmTrie::try_from(map).map_err(failed)?;
+        let held: BTreeSet<Block6> = never
+            .keys()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(failed)?
+            .into_iter()
+            .map(|key| {
+                Block6::of(
+                    Ipv6Addr::from(key.data()),
+                    u8::try_from(key.prefix_len()).unwrap_or(u8::MAX),
+                )
+            })
+            .collect();
+        let new: Vec<Block6> = wanted.difference(&held).copied().collect();
+        let gone: Vec<Block6> = held.difference(&wanted).copied().collect();
+        let let_go = |never: &mut LpmTrie<&mut MapData, maps::v6::Address6, u8>| {
+            for block in &gone {
+                match never.remove(&key(block)) {
+                    Ok(()) | Err(MapError::KeyNotFound) => {}
+                    Err(source) => return Err(failed(source)),
+                }
+            }
+            Ok(())
+        };
+        let gone_first = held.len() + new.len() > maps::most::NEVER6 as usize;
+        if gone_first {
+            let_go(&mut never)?;
+        }
+        for block in &new {
+            never.insert(&key(block), &1, 0).map_err(failed)?;
+        }
+        if !gone_first {
+            let_go(&mut never)?;
+        }
+        if !new.is_empty() || !gone.is_empty() {
+            let listed = |blocks: &[Block6]| {
+                blocks
+                    .iter()
+                    .map(Block6::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            info!(
+                kept = wanted.len(),
+                new = %listed(&new),
+                gone = %listed(&gone),
+                "the IPv6 blocks no machine reaches by way of the outside are others than the programs had: the ones every cluster has, the ones named, and the links of the card's addresses"
+            );
+        }
+        if left_out.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Never6Full {
+                left_out: left_out.join(" "),
+                most: maps::most::NEVER6,
+            })
+        }
+    }
+
+    /// Brings the blocks no machine reaches over IPv6 by way of the
+    /// outside to the addresses the card holds now, as a look at the host
+    /// finds them: the link of an address it came to is closed, and that
+    /// of one it lost is closed no more. A host that refuses is said once,
+    /// and once more when it holds again: the blocks kept before stay.
+    pub fn keep_never6(&mut self) {
+        if self.ipv6.is_none() {
+            return;
+        }
+        match (self.bring_never6(), self.never6_unkept) {
+            (Ok(()), false) | (Err(_), true) => {}
+            (Ok(()), true) => {
+                self.never6_unkept = false;
+                info!(
+                    "the links of the card's addresses are closed to the machines over IPv6 as the card holds them now, again"
+                );
+            }
+            (Err(error), false) => {
+                self.never6_unkept = true;
+                warn!(error = %error, "the IPv6 blocks no machine reaches by way of the outside are not brought to the addresses the card holds now: a machine reaches by way of the outside what is on a link the card came to since");
+            }
+        }
     }
 
     /// The card IPv6 leaves by, as the kernel numbers it now: none where no

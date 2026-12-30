@@ -2367,6 +2367,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             None => self.look_applies.store(true, Ordering::SeqCst),
         }
         self.look_at_ipv6(network);
+        // The card's addresses as they are now: the links no machine
+        // reaches over IPv6 by way of the outside follow them.
+        network
+            .lock()
+            .expect("the network is not poisoned")
+            .keep_never6();
         self.say_to_the_machines(network);
         let written = network
             .lock()

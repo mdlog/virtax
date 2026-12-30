@@ -812,6 +812,10 @@ fn render_worker_env(node: &WorkerNode) -> Result<String> {
             args.push("--ipv6-card".to_owned());
             args.push(card.clone());
         }
+        for block in &node.ipv6_never {
+            args.push("--ipv6-never".to_owned());
+            args.push(block.to_string());
+        }
     }
     Ok(format!("VIRTAX_WORKER_ARGS=\"{}\"\n", args.join(" ")))
 }

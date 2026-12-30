@@ -62,6 +62,25 @@ pub enum Error {
         "machines are given their own IPv6 addresses on the outside (direct) only by a card whose link has the prefix, and none is named"
     )]
     NoCardForDirect,
+    #[error(
+        "{0:?} is not an IPv6 block, an address and a prefix length of at most 128 such as 2001:db8:aa::/48"
+    )]
+    Block6(String),
+    #[error(
+        "the IPv6 block {written} has bits set after its prefix length: it is an address in {block}, which is what to write if that block is the one meant"
+    )]
+    Block6Bits {
+        written: String,
+        block: crate::Block6,
+    },
+    #[error(
+        "{named} IPv6 blocks are named that no machine is to reach by way of the outside, more than the {most} the programs can keep beside the ones every cluster has"
+    )]
+    TooManyNever6 { named: usize, most: usize },
+    #[error(
+        "the links of the card's addresses {left_out} are not closed to the machines over IPv6: the programs keep {most} blocks no machine reaches by way of the outside, and the ones named leave these no room"
+    )]
+    Never6Full { left_out: String, most: u32 },
     #[error("the gateway {gateway} is not a host address of the machines' range {addresses}")]
     Gateway { gateway: Ipv4Addr, addresses: Block },
     #[error(

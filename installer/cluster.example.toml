@@ -245,6 +245,16 @@ outside = "eth0"
 # Optional: the card machines' IPv6 leaves by, where it is not `outside`. Said once
 # for every worker; a worker's own `ipv6_card` wins.
 # ipv6_card = "eth1"
+# Optional: blocks of IPv6 addresses no machine reaches by way of the outside, the
+# same for every worker. A machine never reaches a worker's own addresses, nor the
+# link (the /64) of an address the worker's card holds, nor where a cloud answers
+# its instances for their metadata (fd00:ec2::/32). Whatever else a worker reaches
+# through its router a machine reaches too, in "nat" as the worker itself. So name
+# here your own networks, and the IPv6 subnets of the cluster's nodes where they
+# are not on the workers' own link: the cluster names its nodes by IPv4 alone, and
+# so cannot know them. Each is an address and a length with nothing set after the
+# length, at most 255 of them.
+# ipv6_never = ["2001:db8:aa::/48", "fd12:3456:789a::/48"]
 # Optional: memory overcommit multiplier (>= 1.0) or "disabled". When left out, 2.0
 # on a worker with put_away and 1.0 on one without: without put_away nothing gives
 # back what a machine wrote, so machines that write all of their memory would run
@@ -360,7 +370,8 @@ at = "192.0.2.20"
 # said under [cluster.worker].
 # outside = "eth1"
 # Optional: this worker's own card for machines' IPv6, where it is not the one said
-# under [cluster.worker] (never its own ipv6_prefix: every worker has the same).
+# under [cluster.worker] (never its own ipv6_prefix or ipv6_never: every worker has
+# the same).
 # ipv6_card = "eth2"
 # Optional: this host's endpoint in an EVPN fabric (see [cluster.evpn]): its AS
 # number and its endpoint address, both given by whoever runs the fabric, and

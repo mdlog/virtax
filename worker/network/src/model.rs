@@ -63,6 +63,13 @@ pub struct Ipv6 {
     /// The card what machines send to the outside over IPv6 leaves by. With
     /// none, machines reach each other over IPv6 and nothing outside.
     pub card: Option<CardName>,
+    /// The blocks no machine reaches by way of the outside, as the operator
+    /// names them: its own networks, and the IPv6 subnets of the cluster's
+    /// nodes, which a cluster that names its nodes by IPv4 alone cannot
+    /// know. Kept beside the ones every cluster has
+    /// ([`NEVER`](virtax_network_maps::v6::NEVER)) and the link of every
+    /// address the card holds, which need no naming.
+    pub never: Vec<Block6>,
 }
 
 /// How what machines send over IPv6 reaches the outside, and the outside
@@ -110,6 +117,81 @@ impl Ipv6 {
             });
         }
         Ok(prefix)
+    }
+
+    /// How many blocks an operator names at most: what the programs keep
+    /// ([`most::NEVER6`](virtax_network_maps::most::NEVER6)) less the ones
+    /// every cluster has.
+    pub const MOST_NEVER: usize =
+        virtax_network_maps::most::NEVER6 as usize - virtax_network_maps::v6::NEVER.len();
+}
+
+/// An IPv6 block: an address and how many of its first bits every address
+/// of the block shares, with none of the bits after them set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Block6 {
+    address: Ipv6Addr,
+    prefix: u8,
+}
+
+impl Block6 {
+    const MOST: u8 = 128;
+
+    /// The block of `prefix` bits `address` lies in: whatever it has set
+    /// after them is let go. A length over 128 is taken as 128.
+    #[must_use]
+    pub fn of(address: Ipv6Addr, prefix: u8) -> Self {
+        let prefix = prefix.min(Self::MOST);
+        let mask = u128::MAX
+            .checked_shl(u32::from(Self::MOST - prefix))
+            .unwrap_or(0);
+        Self {
+            address: Ipv6Addr::from_bits(address.to_bits() & mask),
+            prefix,
+        }
+    }
+
+    #[must_use]
+    pub fn address(self) -> Ipv6Addr {
+        self.address
+    }
+
+    #[must_use]
+    pub fn prefix(self) -> u8 {
+        self.prefix
+    }
+}
+
+impl FromStr for Block6 {
+    type Err = Error;
+
+    /// The block `written` gives, an address and a length of at most 128,
+    /// such as `2001:db8:aa::/48`. One with a bit set after its length is
+    /// refused, and not cut down to the block it lies in: an address
+    /// written where a block is meant is a mistake worth telling, since the
+    /// block it would be taken for is wider than what was written.
+    fn from_str(written: &str) -> Result<Self, Error> {
+        let unreadable = || Error::Block6(written.to_owned());
+        let (address, prefix) = written.split_once('/').ok_or_else(unreadable)?;
+        let address: Ipv6Addr = address.parse().map_err(|_| unreadable())?;
+        let prefix: u8 = prefix.parse().map_err(|_| unreadable())?;
+        if prefix > Self::MOST {
+            return Err(unreadable());
+        }
+        let block = Self::of(address, prefix);
+        if block.address != address {
+            return Err(Error::Block6Bits {
+                written: written.to_owned(),
+                block,
+            });
+        }
+        Ok(block)
+    }
+}
+
+impl fmt::Display for Block6 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}/{}", self.address, self.prefix)
     }
 }
 

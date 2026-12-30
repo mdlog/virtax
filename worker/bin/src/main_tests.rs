@@ -41,6 +41,7 @@ fn a_prefix_alone_leaves_by_the_outside_card_under_the_workers_address() {
             prefix: PREFIX,
             outside: Ipv6Outside::Nat,
             card: Some("eth0".parse().expect("a card")),
+            never: Vec::new(),
         })
     );
     let flags = started(&["--ipv6-prefix", "fd5a:172b:0001:0000::/64"]).expect("flags");
@@ -50,6 +51,7 @@ fn a_prefix_alone_leaves_by_the_outside_card_under_the_workers_address() {
             prefix: PREFIX,
             outside: Ipv6Outside::Nat,
             card: None,
+            never: Vec::new(),
         })
     );
 }
@@ -75,6 +77,7 @@ fn a_card_named_for_ipv6_is_taken_before_the_outside_card() {
             prefix: PREFIX,
             outside: Ipv6Outside::Direct,
             card: Some("eth1".parse().expect("a card")),
+            never: Vec::new(),
         })
     );
 }
@@ -116,6 +119,78 @@ fn a_way_out_for_ipv6_is_nat_or_direct_and_asks_for_a_prefix() {
     assert!(alone.contains("--ipv6-prefix"), "{alone}");
     let alone = refused(&["--ipv6-card", "eth1"]);
     assert!(alone.contains("--ipv6-prefix"), "{alone}");
+}
+
+/// A block no machine reaches by way of the outside is named once for
+/// each, and means nothing without a prefix.
+#[test]
+fn blocks_no_machine_reaches_are_named_once_each_and_ask_for_a_prefix() {
+    let flags = started(&[
+        "--outside",
+        "eth0",
+        "--ipv6-prefix",
+        "fd5a:172b:1::/64",
+        "--ipv6-never",
+        "2001:db8:aa::/48",
+        "--ipv6-never",
+        "fd12:3456:789a:1::/64",
+    ])
+    .expect("flags");
+    assert_eq!(
+        ipv6(&flags.node).expect("read"),
+        Some(Ipv6 {
+            prefix: PREFIX,
+            outside: Ipv6Outside::Nat,
+            card: Some("eth0".parse().expect("a card")),
+            never: vec![
+                "2001:db8:aa::/48".parse().expect("a block"),
+                "fd12:3456:789a:1::/64".parse().expect("a block"),
+            ],
+        })
+    );
+    let alone = refused(&["--ipv6-never", "2001:db8:aa::/48"]);
+    assert!(alone.contains("--ipv6-prefix"), "{alone}");
+}
+
+/// A block is an address and a length of at most 128 with nothing set
+/// after the length: anything else is refused at the start, an address
+/// written where a block is meant with the block it lies in.
+#[test]
+fn a_block_that_does_not_read_or_has_bits_set_after_its_length_is_refused() {
+    let named = |block| refused(&["--ipv6-prefix", "fd5a:172b:1::/64", "--ipv6-never", block]);
+    let longer = named("2001:db8::/129");
+    assert!(
+        longer.contains("a prefix length of at most 128 such as 2001:db8:aa::/48"),
+        "{longer}"
+    );
+    let unreadable = named("10.64.0.0/10");
+    assert!(unreadable.contains("is not an IPv6 block"), "{unreadable}");
+    let bits = named("fd00:ec2::254/32");
+    assert!(bits.contains("it is an address in fd00:ec2::/32"), "{bits}");
+}
+
+/// More blocks than the worker's programs keep are refused at the start,
+/// and as many as they keep are taken.
+#[test]
+fn more_blocks_than_the_programs_keep_are_refused() {
+    let naming = |blocks: usize| {
+        let mut with = vec!["--ipv6-prefix".to_owned(), "fd5a:172b:1::/64".to_owned()];
+        for block in 0..blocks {
+            with.push("--ipv6-never".to_owned());
+            with.push(format!("2001:db8:{block:x}::/48"));
+        }
+        let with: Vec<&str> = with.iter().map(String::as_str).collect();
+        ipv6(&started(&with).expect("flags").node)
+    };
+    let error = naming(Ipv6::MOST_NEVER + 1).expect_err("too many");
+    assert!(
+        error
+            .to_string()
+            .contains("--ipv6-never names 256 blocks, and a worker keeps at most 255"),
+        "{error}"
+    );
+    let kept = naming(Ipv6::MOST_NEVER).expect("read").expect("a prefix");
+    assert_eq!(kept.never.len(), Ipv6::MOST_NEVER);
 }
 
 /// Machines have their own addresses on a card's link only where there is

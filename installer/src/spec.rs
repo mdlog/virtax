@@ -400,6 +400,57 @@ impl Ipv6Outside {
     }
 }
 
+/// A block of IPv6 addresses no machine reaches by way of the outside (one of `ipv6_never`): an address and how
+/// many of its first bits every address of the block shares, with nothing set after them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Ipv6Block {
+    address: Ipv6Addr,
+    length: u8,
+}
+
+impl TryFrom<String> for Ipv6Block {
+    type Error = String;
+
+    fn try_from(said: String) -> Result<Self, Self::Error> {
+        let wrong = |why: &str| {
+            format!(
+                "a worker's ipv6_never names {said:?}, {why}: each is a block of IPv6 addresses no machine reaches by way of the outside, an address and a length of at most 128 with nothing set after the length, such as \"2001:db8:aa::/48\""
+            )
+        };
+        let Some((address, length)) = said.split_once('/') else {
+            return Err(wrong("which has no length"));
+        };
+        let Ok(address) = address.parse::<Ipv6Addr>() else {
+            return Err(wrong("whose address is not an IPv6 address"));
+        };
+        let Some(length) = length.parse::<u8>().ok().filter(|length| *length <= 128) else {
+            return Err(wrong("whose length is not a number up to 128"));
+        };
+        // An address written where a block is meant is refused, and not cut down to the block it lies in, which
+        // is wider than what was written: the worker refuses it the same way.
+        let within = u128::MAX.checked_shl(128 - u32::from(length)).unwrap_or(0);
+        let block = Ipv6Addr::from_bits(address.to_bits() & within);
+        if block != address {
+            return Err(wrong(&format!(
+                "which has bits set after its first {length} (it is an address in {block}/{length})"
+            )));
+        }
+        Ok(Self { address, length })
+    }
+}
+
+/// As the worker's `--ipv6-never` takes it.
+impl std::fmt::Display for Ipv6Block {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}/{}", self.address, self.length)
+    }
+}
+
+/// How many blocks a worker's `--ipv6-never` names at most: what its programs hold (256) less the ones every
+/// cluster has (1). A worker given more does not start, and says the same number.
+const MOST_IPV6_NEVER: usize = 255;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerNode {
@@ -418,6 +469,11 @@ pub struct WorkerNode {
     pub ipv6_outside: Option<Ipv6Outside>,
     /// The card machines' IPv6 leaves by, where it is not `outside` (`--ipv6-card`)
     pub ipv6_card: Option<String>,
+    /// The blocks of IPv6 addresses no machine reaches by way of the outside, the same on every worker (each an
+    /// `--ipv6-never`): the operator's own networks and the nodes' IPv6 subnets, which the cluster, naming its
+    /// nodes by IPv4 alone, cannot know
+    #[serde(default)]
+    pub ipv6_never: Vec<Ipv6Block>,
     /// Number of VMM processes started in advance on this worker (defaults to 2)
     pub spare: Option<u32>,
     /// Memory overcommit ratio (`>= 1.0`, or `"disabled"`; when left out, `2.0` on a worker with `put_away` and `1.0`
@@ -1028,6 +1084,7 @@ impl ClusterSpec {
 
         check_file_pools(&self.worker)?;
         check_one_ipv6_prefix(&self.worker)?;
+        check_one_ipv6_never(&self.worker)?;
         check_buckets(&self.worker)?;
         check_machines_block(self, &[])?;
         check_evpn(self)?;
@@ -1531,6 +1588,7 @@ fn check_ipv6(node: &WorkerNode) -> Result<()> {
         for (key, said) in [
             ("ipv6_outside", node.ipv6_outside.is_some()),
             ("ipv6_card", node.ipv6_card.is_some()),
+            ("ipv6_never", !node.ipv6_never.is_empty()),
         ] {
             if said {
                 bail!(
@@ -1546,6 +1604,42 @@ fn check_ipv6(node: &WorkerNode) -> Result<()> {
             "worker '{}' sets ipv6_prefix = \"{prefix}\" and names no card: what its machines send to the outside over IPv6 leaves by ipv6_card, or by outside when ipv6_card is left out; give the worker one of them",
             node.name
         );
+    }
+    if node.ipv6_never.len() > MOST_IPV6_NEVER {
+        bail!(
+            "worker '{}' names {} blocks in ipv6_never, and a worker keeps at most {MOST_IPV6_NEVER}: one given more does not start; name fewer, wider blocks",
+            node.name,
+            node.ipv6_never.len()
+        );
+    }
+    Ok(())
+}
+
+/// Every worker keeps its machines from the same blocks of IPv6 addresses: a machine moves between workers, and
+/// would reach on one what another refuses it. The order they are written in, and a block written twice, say
+/// nothing.
+fn check_one_ipv6_never(workers: &[WorkerNode]) -> Result<()> {
+    let named =
+        |node: &WorkerNode| -> BTreeSet<Ipv6Block> { node.ipv6_never.iter().copied().collect() };
+    let written = |blocks: &BTreeSet<Ipv6Block>| {
+        let blocks: Vec<String> = blocks.iter().map(|block| format!("\"{block}\"")).collect();
+        format!("[{}]", blocks.join(", "))
+    };
+    let Some(first) = workers.first() else {
+        return Ok(());
+    };
+    let blocks = named(first);
+    for node in workers {
+        let own = named(node);
+        if own != blocks {
+            bail!(
+                "worker '{}' sets ipv6_never = {} and worker '{}' sets ipv6_never = {}: every worker of a cluster keeps its machines from the same blocks, since a machine moves between workers and would reach on one what another refuses it; say it once for every worker under [cluster.worker]",
+                first.name,
+                written(&blocks),
+                node.name,
+                written(&own)
+            );
+        }
     }
     Ok(())
 }
