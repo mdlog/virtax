@@ -3,7 +3,8 @@
 //! The gateway is the one neighbour a machine has: it is the router a
 //! machine hears of, and it stands for every address a machine asks the
 //! hardware address of. Nothing a machine says of neighbours is carried on to
-//! anyone, so no machine speaks as a router or as another machine.
+//! anyone, so no machine speaks as a router or as another machine. All the
+//! worker takes from it is which machines to go on advertising to.
 
 use core::mem::size_of;
 
@@ -13,7 +14,9 @@ use virtax_network_maps::{Address, Config, Config6, hardware};
 
 use crate::decision::{Decision, Reason};
 use crate::maps;
-use crate::packet::{ETHERNET, Frame, NeighbourSolicitation, RouterSolicitation, same};
+use crate::packet::{
+    ETHERNET, Frame, NeighbourAdvertisement, NeighbourSolicitation, RouterSolicitation, same,
+};
 
 /// Answers a machine that asks whose hardware address `target` has: the
 /// gateway's, when the target is the gateway's own link-local address or an
@@ -94,6 +97,38 @@ pub fn asked(
     }
     maps::asked6(own);
     answer(ctx, config, own, ifindex, &config6.advertisement)
+}
+
+/// Notes a machine that answers the worker's own question, and drops the
+/// answer as everything a machine says of neighbours, which is carried on to
+/// nobody. A machine woken or moved onto this worker has its router already
+/// and asks for none, so it would never be noted here, hear no advertisement
+/// again, and lose its route when the last one it heard ran out. The worker
+/// therefore asks each machine it has not noted whose its link-local address
+/// is, from the gateway's, and the machine's answer to the gateway for that
+/// address, from that address, is taken as its asking was. The answer need
+/// say no more than the address: asked alone, a machine leaves out the
+/// option that names its hardware address. An advertisement of any other
+/// address, from any other or to any other is dropped and notes nothing, as
+/// is one that is no neighbour's own.
+pub fn advertised(frame: Frame, config: &Config, own: Address) -> Decision {
+    if answers_the_gateway_for_its_own(frame, config, own) {
+        maps::asked6(own);
+    }
+    Decision::Drop(Reason::Neighbours)
+}
+
+fn answers_the_gateway_for_its_own(frame: Frame, config: &Config, own: Address) -> bool {
+    let (Some(ip), Some(advertisement)) = (frame.ipv6(), frame.neighbour_advertisement()) else {
+        return false;
+    };
+    let link_local = v6::link_local(own);
+    ip.carried() >= size_of::<NeighbourAdvertisement>()
+        && ip.hop_limit == v6::NEIGHBOURS_HOP_LIMIT
+        && advertisement.icmp.code == 0
+        && same(&ip.source, &link_local)
+        && same(&advertisement.target, &link_local)
+        && same(&ip.destination, &v6::link_local(config.gateway))
 }
 
 /// Makes the frame the gateway's answer `packet` to the machine at `own`,

@@ -79,6 +79,16 @@ pub struct NeighbourSolicitation {
     pub target: Address6,
 }
 
+/// A neighbour advertisement before its options.
+#[repr(C)]
+pub struct NeighbourAdvertisement {
+    pub icmp: Icmp6,
+    /// Whether it is a router's, was asked for and overrides what was known,
+    /// then nothing.
+    pub flags: [u8; 4],
+    pub target: Address6,
+}
+
 #[repr(C)]
 pub struct Arp {
     pub hardware: [u8; 2],
@@ -110,6 +120,7 @@ impl sealed::Header for Ipv6 {}
 impl sealed::Header for Icmp6 {}
 impl sealed::Header for RouterSolicitation {}
 impl sealed::Header for NeighbourSolicitation {}
+impl sealed::Header for NeighbourAdvertisement {}
 impl sealed::Header for Ports {}
 impl sealed::Header for Tcp {}
 
@@ -186,6 +197,10 @@ impl Frame {
     }
 
     pub fn neighbour_solicitation(self) -> Option<&'static mut NeighbourSolicitation> {
+        self.header(CARRIED6)
+    }
+
+    pub fn neighbour_advertisement(self) -> Option<&'static mut NeighbourAdvertisement> {
         self.header(CARRIED6)
     }
 
