@@ -26,13 +26,13 @@ use crate::{
     NetRoute, OutsideFlow, Place, Position, PublicFlow, ReplyRoute, Routes, Scope, Settings,
     TapName, Vni,
 };
-use crate::{boundary, naming, outside};
+use crate::{advertise, boundary, naming, outside};
 
 pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
 pub const FABRIC_TUNNEL: &str = "virtax-net-fab";
 
-const MAPS: [&str; 41] = [
+const MAPS: [&str; 42] = [
     names::NAMES_DEVICES,
     names::NAMES_SCOPES,
     names::NETS,
@@ -74,6 +74,7 @@ const MAPS: [&str; 41] = [
     names::FROM_WORKER,
     names::SEGMENTS,
     names::CONFIG6,
+    names::ASKED6,
 ];
 /// Every map of the worker's programs that keeps a machine's connections,
 /// by the machine's address in its key: a machine that goes leaves no
@@ -1377,6 +1378,74 @@ impl Network {
         system::index(card.as_str())
     }
 
+    /// The answer to a machine that asks for a router over IPv6: the same
+    /// bytes for every machine, and at every worker.
+    fn advertisement(&self, ipv6: &Ipv6) -> [u8; maps::v6::ROUTER_ADVERTISEMENT] {
+        maps::v6::router_advertisement(
+            &ipv6.prefix,
+            self.settings.gateway.octets(),
+            self.settings.mtu,
+        )
+    }
+
+    /// The cluster's devices tapped here that asked for a router over IPv6
+    /// ([`names::ASKED6`]), each as its tap's index and its address: the
+    /// ones the worker goes on advertising to. One that never asked, or
+    /// asked from another address than the one the programs let through,
+    /// is not among them, and stays on IPv4. None on a worker that carries
+    /// no IPv6.
+    pub fn asked_for_a_router(&mut self) -> Result<Vec<(u32, Ipv4Addr)>, Error> {
+        if self.ipv6.is_none() {
+            return Ok(Vec::new());
+        }
+        let taps: Vec<(u32, Address)> = table::<u32, maps::Tap>(&mut self.ebpf, names::TAPS)?
+            .iter()
+            .map(|entry| entry.map(|(index, tap)| (index, tap.address)))
+            .collect::<Result<_, _>>()
+            .map_err(|source| Error::Map {
+                name: names::TAPS,
+                source,
+            })?;
+        let asked = table::<Address, u64>(&mut self.ebpf, names::ASKED6)?;
+        let mut tapped = Vec::new();
+        for (index, address) in taps {
+            if last_seen(&asked, &address, names::ASKED6)?.is_some() {
+                tapped.push((index, Ipv4Addr::from(address)));
+            }
+        }
+        Ok(tapped)
+    }
+
+    /// The router's advertisement again for every machine here that asked
+    /// for a router, each as its tap's index and the frame to send out of
+    /// it ([`advertise::send`]), which a caller does with no lock of the
+    /// network's held. A machine asks only as its link comes up, and what
+    /// it learned of the answer runs out: the worker says the same answer
+    /// again before then.
+    pub fn advertisements_due(&mut self) -> Result<Vec<(u32, [u8; advertise::FRAME])>, Error> {
+        let Some(ipv6) = self.ipv6.clone() else {
+            return Ok(Vec::new());
+        };
+        let advertisement = self.advertisement(&ipv6);
+        let gateway = self.settings.gateway.octets();
+        Ok(self
+            .asked_for_a_router()?
+            .into_iter()
+            .map(|(tap, address)| {
+                let to = maps::hardware(address.octets());
+                (tap, advertise::frame(to, gateway, &advertisement))
+            })
+            .collect())
+    }
+
+    /// The prefix the machines' addresses over IPv6 are under, on a worker
+    /// that carries IPv6: none on one given no prefix, and on one that
+    /// could not set IPv6 up.
+    #[must_use]
+    pub fn ipv6_prefix(&self) -> Option<maps::v6::Prefix> {
+        self.ipv6.as_ref().map(|ipv6| ipv6.prefix)
+    }
+
     /// Writes what the programs that carry IPv6 read ([`names::CONFIG6`]),
     /// before any of them is attached: the prefix, the card, and the answer
     /// to a machine that asks for a router, which is the same bytes for
@@ -1394,11 +1463,7 @@ impl Network {
                     prefix: ipv6.prefix,
                     outside: card.unwrap_or(0),
                     flags: maps::flags6::ON,
-                    advertisement: maps::v6::router_advertisement(
-                        &ipv6.prefix,
-                        self.settings.gateway.octets(),
-                        self.settings.mtu,
-                    ),
+                    advertisement: self.advertisement(ipv6),
                 }
             }
             None => maps::Config6 {
@@ -2174,6 +2239,12 @@ impl Network {
             let gone = self.forget_own_openings_of(&anew)?;
             if gone > 0 {
                 info!(addresses = ?anew, gone, "the own openings of machines whose addresses another machine has now are forgotten");
+            }
+            // That the machine before asked for a router over IPv6 says
+            // nothing of the one that has its address now, which asks for
+            // itself once its link is up: after this apply, which names it.
+            for address in &anew {
+                forget::<Address, u64>(&mut self.ebpf, names::ASKED6, &address.octets())?;
             }
         }
         let mut changed = false;

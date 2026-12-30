@@ -1222,6 +1222,9 @@ struct Shared<C, P> {
     outside_unread: AtomicBool,
     /// The same of the table for the machines' IPv6.
     ipv6_unread: AtomicBool,
+    /// When the machines that asked for a router over IPv6 were last said
+    /// its advertisement again.
+    advertised: Mutex<Option<Instant>>,
     routed: Mutex<Option<virtax_network::Routes>>,
     /// The addresses whose connections are to be forgotten, and where the
     /// network's maps are pinned: both used without the network's lock.
@@ -2363,6 +2366,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             None => self.look_applies.store(true, Ordering::SeqCst),
         }
         self.look_at_ipv6(network);
+        self.advertise_again(network);
         let written = network
             .lock()
             .expect("the network is not poisoned")
@@ -2436,6 +2440,51 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     );
                 }
             }
+        }
+    }
+
+    /// Says the router's advertisement again to every machine here that
+    /// asked for a router over IPv6, at most every [`ADVERTISED_EVERY`] and
+    /// once as the worker starts: which machines is taken under the
+    /// network's lock, and each frame is sent out of its machine's tap
+    /// with none held.
+    fn advertise_again(&self, network: &Mutex<virtax_network::Network>) {
+        {
+            let mut advertised = lock(&self.advertised);
+            if advertised.is_some_and(|at| at.elapsed() < ADVERTISED_EVERY) {
+                return;
+            }
+            *advertised = Some(Instant::now());
+        }
+        let due = network
+            .lock()
+            .expect("the network is not poisoned")
+            .advertisements_due();
+        let due = match due {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::warn!(
+                    "the machines that asked for a router over IPv6 cannot be listed, and none is said its advertisement again until the next time: {error:#}"
+                );
+                return;
+            }
+        };
+        let mut unsent = 0usize;
+        for (tap, frame) in &due {
+            // A tap that is down takes no frame, and its machine does not
+            // run to hear one: it asks again as its link comes up, or
+            // hears the next.
+            if let Err(error) = virtax_network::advertise::send(*tap, frame) {
+                tracing::debug!(tap, "the router's advertisement is not sent: {error}");
+                unsent += 1;
+            }
+        }
+        if !due.is_empty() {
+            tracing::debug!(
+                machines = due.len(),
+                unsent,
+                "the router's advertisement is said again to the machines that asked for a router over IPv6"
+            );
         }
     }
 
@@ -2645,6 +2694,12 @@ const OWN_SWEPT_EVERY: Duration = Duration::from_secs(60);
 /// How often the host's outside table is read back: what something else on
 /// the host wiped is written again within this, at the cost of one nft run.
 const OUTSIDE_LOOKED_EVERY: Duration = Duration::from_secs(30);
+
+/// How often a machine that asked for a router over IPv6 is said the
+/// router's advertisement again: it asks once, as its link comes up, and
+/// what it learned of the answer runs out with the lifetimes the answer
+/// gives, each many times this.
+const ADVERTISED_EVERY: Duration = Duration::from_secs(600);
 
 /// A machine found running in `socket`'s vmm, which is not starting now.
 fn found_running(
@@ -4168,6 +4223,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 own_swept: Mutex::default(),
                 outside_unread: AtomicBool::new(false),
                 ipv6_unread: AtomicBool::new(false),
+                advertised: Mutex::new(None),
                 routed: Mutex::default(),
                 speaker: None,
                 announced: None,

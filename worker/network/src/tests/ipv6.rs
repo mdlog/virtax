@@ -777,3 +777,83 @@ fn the_hosts_tracking_of_a_connection_over_ipv6_is_forgotten_by_its_address() {
         );
     });
 }
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_machine_that_asked_for_a_router_is_advertised_to_until_its_address_is_another_machines() {
+    isolated("ipv6-asked", |settings| {
+        let settings = with_ipv6(&settings, Ipv6Outside::Nat, None);
+        let mut network = Network::open(settings.clone()).expect("the network opens");
+        let asked = Ipv4Addr::new(10, 0, 0, 2);
+        let index = network
+            .tap(&tap("vx-six-asked"), Scope::Cluster, asked)
+            .expect("the tap");
+        network
+            .tap(
+                &tap("vx-six-silent"),
+                Scope::Cluster,
+                Ipv4Addr::new(10, 0, 0, 3),
+            )
+            .expect("the tap of a machine that asks for no router");
+        assert!(network.asked_for_a_router().expect("listed").is_empty());
+        // As the program at a tap notes a device that asked: the one tapped
+        // here, and one that is not.
+        for address in [asked, Ipv4Addr::new(10, 0, 0, 9)] {
+            table::<Address, u64>(&mut network.ebpf, names::ASKED6)
+                .expect("the map")
+                .insert(&address.octets(), &1, 0)
+                .expect("noted");
+        }
+        assert_eq!(
+            network.asked_for_a_router().expect("listed"),
+            [(index, asked)]
+        );
+        let frame = crate::advertise::frame(
+            maps::hardware(asked.octets()),
+            GATEWAY.octets(),
+            &v6::router_advertisement(&PREFIX, GATEWAY.octets(), 1450),
+        );
+        assert_eq!(network.advertisements_due().expect("due"), [(index, frame)]);
+        // What a machine asked is kept over a start of the worker, and
+        // while its address is its own: a wake asks nothing again.
+        drop(network);
+        let mut network = Network::open(settings).expect("the network opens again");
+        network
+            .apply(&owned_by("machine-a", asked))
+            .expect("applied");
+        network
+            .apply(&routes_with_no_nets())
+            .expect("applied with the machine away");
+        network
+            .apply(&owned_by("machine-a", asked))
+            .expect("applied with the machine back");
+        assert_eq!(
+            network.asked_for_a_router().expect("listed"),
+            [(index, asked)]
+        );
+        // Another machine with the address asks for itself.
+        network
+            .apply(&owned_by("machine-b", asked))
+            .expect("applied with another machine at the address");
+        assert!(network.asked_for_a_router().expect("listed").is_empty());
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_worker_with_no_ipv6_advertises_to_no_machine_whatever_an_earlier_run_noted() {
+    isolated("ipv6-asked-off", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let asked = Ipv4Addr::new(10, 0, 0, 2);
+        network
+            .tap(&tap("vx-six-was"), Scope::Cluster, asked)
+            .expect("the tap");
+        table::<Address, u64>(&mut network.ebpf, names::ASKED6)
+            .expect("the map")
+            .insert(&asked.octets(), &1, 0)
+            .expect("noted");
+        assert!(network.asked_for_a_router().expect("listed").is_empty());
+        assert!(network.advertisements_due().expect("due").is_empty());
+        assert_eq!(network.ipv6_prefix(), None);
+    });
+}
