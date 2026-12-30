@@ -1,0 +1,15 @@
+# The runs behind IPV6.md
+
+What the three scripts beside this directory (`ipv6-paths`, `ipv6-move-off`, `ipv6-first`) wrote on 30 December 2026 against a lab of three QEMU/KVM nodes (two workers, and an ingress node that is also the router of the workers' link, with an outside host behind it), on the build of commit 2514ac2ed unless a file's name says otherwise. Nothing was run again for a better number. Times are UTC. The last column of a row names where the run's notes lay on the lab's host.
+
+| File | What it is |
+|---|---|
+| `move-off.power-cut.tsv` | 30 trials: one machine, an IPv4 and an IPv6 stream to the outside at once, moved live, the worker it left powered off 2 s later, watched 60 s |
+| `move-off.control.tsv` | 5 trials of the same without the power-off |
+| `move-off.table.txt` | `ipv6-move-off --table` of the two files above |
+| `first.rows.tsv`, `first.table.txt` | `ipv6-first`, 20 turns of create, fork, move and wake, and its table. The run ended FAIL: the cluster called off 2 of its 20 moves |
+| `first.called-off.worker-0.journal.txt` | the two lines the source worker logged for those moves |
+| `paths.direct.out`, `paths.nat.out` | `ipv6-paths` in each mode |
+| `paths.direct.before-the-review-fixes.out` | the same script one commit range earlier (4fac5fbd7): the four claims that fail there are what the review found |
+| `advertisement-after-move.tsv` | a machine's counters of router advertisements and neighbour solicitations before and after each of two moves |
+| `throughput.tsv` | one iperf3 TCP stream for 10 s between machines on the two workers, by family and direction |

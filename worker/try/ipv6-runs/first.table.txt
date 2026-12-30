@@ -1,0 +1,24 @@
+rows: /data/tmp/virtax-lab2/logs/ipv6-first/ipv6-first.8GcWlb/rows.tsv
+series     case   milliseconds                                     n   median    least     most  never
+final2-direct fresh  first IPv4 answer, from the action's return     20     -657     -732     -537  0
+final2-direct fresh  first IPv6 answer, from the action's return     20     -657     -733     -538  0
+final2-direct fresh  first IPv4 answer, from the action asked        20     1685     1620     1785  0
+final2-direct fresh  first IPv6 answer, from the action asked        20     1685     1620     1786  0
+final2-direct fresh  the action returns, from asked                  20     2360     2180     2488  0
+final2-direct fork   first IPv4 answer, from the action's return     20      -22      -33        6  0
+final2-direct fork   first IPv6 answer, from the action's return     20      -20      -32       25  0
+final2-direct fork   first IPv4 answer, from the action asked        20      174      144      282  0
+final2-direct fork   first IPv6 answer, from the action asked        20      188      144      282  0
+final2-direct fork   the action returns, from asked                  20      200      162      306  0
+final2-direct move   first IPv4 answer, from the action's return     20       -8      -14       -3  0
+final2-direct move   first IPv6 answer, from the action's return     20       -7      -14       -2  0
+final2-direct move   first IPv4 answer, from the action asked        20     1866     1053     2973  0
+final2-direct move   first IPv6 answer, from the action asked        20     1867     1054     2974  0
+final2-direct move   the action returns, from asked                  20     1875     1062     2976  0
+final2-direct move   IPv4 silence                                    20       44       28     1026  0
+final2-direct move   IPv6 silence                                    20       46       28     1026  0
+final2-direct wake   first IPv4 answer, from the action's return     20        3       -7       12  0
+final2-direct wake   first IPv6 answer, from the action's return     20        4       -6       14  0
+final2-direct wake   first IPv4 answer, from the action asked        20     1803     1090     2039  0
+final2-direct wake   first IPv6 answer, from the action asked        20     1804     1091     2041  0
+final2-direct wake   the action returns, from asked                  20     1801     1094     2037  0

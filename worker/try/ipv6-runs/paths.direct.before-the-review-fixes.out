@@ -1,0 +1,57 @@
+│ Waiting for the disk dsk_cb4cfbcee82e6291de26…
+│ Waiting for the disk dsk_64cd0e3da06326d1e58f…
+│ Waiting for the disk dsk_140d13a2610aa83f3c62…
+│ Waiting for the disk dsk_63effb06067c808690d1…
+10:14:31 IPV6_PREFIX is not given: the prefix is taken from paths-a's own address fd00:77::aff:fe40:2, so its address claim says its interface id only
+PASS       address a          paths-a on worker-0: 10.64.0.2 (paths-a's hardware address 02:00:0a:40:00:02) gives fd00:77::aff:fe40:2, and its kernel has that address and no other
+PASS       route a            paths-a's only default route is fe80::aff:fe40:1, its gateway 10.64.0.1's link-local address
+PASS       address b          paths-b on worker-1: 10.64.0.3 (paths-b's hardware address 02:00:0a:40:00:03) gives fd00:77::aff:fe40:3, and its kernel has that address and no other
+PASS       route b            paths-b's only default route is fe80::aff:fe40:1, its gateway 10.64.0.1's link-local address
+PASS       address c          paths-c on worker-1: 10.64.0.4 (paths-c's hardware address 02:00:0a:40:00:04) gives fd00:77::aff:fe40:4, and its kernel has that address and no other
+PASS       route c            paths-c's only default route is fe80::aff:fe40:1, its gateway 10.64.0.1's link-local address
+10:14:31 paths-a fd00:77::aff:fe40:2 on worker-0, paths-b fd00:77::aff:fe40:3 on worker-1, paths-c fd00:77::aff:fe40:4 on worker-1 in another network; prefix fd00:77::/64
+PASS       echo a>b           echo requests answered 5 of 5
+PASS       echo a>b 1400      with 1400 bytes of data: answered 3 of 3
+PASS       tcp a>b            a line echoed by [fd00:77::aff:fe40:3]:7000 in 10 ms
+PASS       echo b>a           echo requests answered 5 of 5
+PASS       echo b>a 1400      with 1400 bytes of data: answered 3 of 3
+PASS       tcp b>a            a line echoed by [fd00:77::aff:fe40:2]:7000 in 8 ms
+PASS       name               paths-b answers AAAA from paths-a: fd00:77::aff:fe40:3
+PASS       apart c>a          paths-c does not reach paths-a: echo requests answered 0 of 2, TCP 7000: TimeoutError: timed out
+PASS       apart c>b          paths-c does not reach paths-b (on its own worker): echo requests answered 0 of 2, TCP 7000: TimeoutError: timed out
+PASS       apart a>c          paths-a does not reach paths-c: echo requests answered 0 of 2, TCP 7000: TimeoutError: timed out
+PASS       apart b>c          paths-b does not reach paths-c (on its own worker): echo requests answered 0 of 2, TCP 7000: TimeoutError: timed out
+PASS       gateway            the gateway's address fd00:77::aff:fe40:1 answers paths-a no TCP on ports 22 53 7403 (echo requests answered: 0 of 2, not judged)
+PASS       host worker-0      the host paths-a runs on (worker-0) answers paths-a neither an echo request nor TCP 22 at fd77:21::5054:ff:fe77:101 fd00:77::11 fd77:77::10 fd77:77::11
+PASS       host worker-1      the other worker's host (worker-1) answers paths-a neither an echo request nor TCP 22 at fd77:22::5054:ff:fe77:201 fd00:77::12 fd77:77::12
+10:15:20 IPV6_MODE is not given: 'direct', worked out from what the outside saw of paths-a (fd00:77::aff:fe40:2; its own address is fd00:77::aff:fe40:2)
+PASS       outside a          [fd00:99::1]:17002 answers paths-a, and saw it come from fd00:77::aff:fe40:2, the machine's own address (direct)
+PASS       bulk a             20000000 bytes sent to [fd00:99::1]:17002 by paths-a came back the same in 0.26 s (sha256 75ec84fda291a7fd)
+PASS       outside b          [fd00:99::1]:17002 answers paths-b, and saw it come from fd00:77::aff:fe40:3, the machine's own address (direct)
+PASS       bulk b             20000000 bytes sent to [fd00:99::1]:17002 by paths-b came back the same in 0.44 s (sha256 e3eb511ba589f72f)
+PASS       inbound echo       an echo request from the outside (fd00:99::1) to paths-a is not answered (0 of 2)
+PASS       inbound closed     paths-a's port 7000, not published, does not open from the outside: closed (TimeoutError: timed out)
+PASS       inbound public     with the public port 192.168.77.14:30139 allocated to paths-a's port 7000, [fd00:77::aff:fe40:2]:7000 opens from the outside (within 1 s)
+PASS       inbound only       exactly that port: paths-a's 7001 stays closed (TimeoutError: timed out), and paths-b's 7000 closed (TimeoutError: timed out)
+PASS       probe syn          a bare SYN from the outside to paths-a's unpublished port 7001, which listens, gets nothing back and did not reach paths-a (one to the published 7000 came back SYN+ACK)
+PASS       probe ack          a segment with only ACK set gets the same answer from an unpublished port that listens (7001: RST; it reached paths-a) and one that is closed (7009: RST; it reached paths-a)
+FAIL       probe fin          an unpublished port's answer tells whether it listens: to a segment with only FIN set, 7001 (listening) answers nothing (it reached paths-a), 7009 (closed) answers RST+ACK (it reached paths-a)
+FAIL       probe none         an unpublished port's answer tells whether it listens: to a segment with no flag set, 7001 (listening) answers nothing (it reached paths-a), 7009 (closed) answers RST+ACK (it reached paths-a)
+PASS       inbound released   the public port released, [fd00:77::aff:fe40:2]:7000 is closed again (within 3 s): closed (TimeoutError: timed out)
+FAIL       never a            paths-a reaches [fd00:98::1]:17002, which the workers were told never to reach: echo requests answered 2 of 2, TCP: a line echoed in 3 ms
+FAIL       never b            paths-b reaches [fd00:98::1]:17002, which the workers were told never to reach: echo requests answered 2 of 2, TCP: a line echoed in 5 ms
+PASS       move 1             worker-0>worker-1 in 1591 ms; echo from-b: 62 requests, 0 lost, longest 69 ms without an answer; echo outside: 62 requests, 0 lost, longest 98 ms without an answer
+PASS       move 2             worker-1>worker-0 in 1176 ms; echo from-b: 54 requests, 0 lost, longest 75 ms without an answer; echo outside: 53 requests, 0 lost, longest 208 ms without an answer
+PASS       moved              after the moves paths-a, on worker-0, has the same address and default route
+PASS       wake               hibernated on worker-0 and woken on worker-1 in 945 ms, paths-a has the same address
+PASS       wake echo b>a      after the wake, echo requests answered 5 of 5
+PASS       wake echo a>b      after the wake, echo requests answered 5 of 5
+
+37 claims hold, 4 fail, 0 not judged; mode direct; prefix fd00:77::/64 (taken from paths-a's own address)
+notes in /tmp/ipv6-paths.L1r5i2 (claims, failures, *.own and *.want of each machine, echo-*.log, exec.err); run began 2026-12-30T10:14:13 UTC
+FAIL
+10:15:50 probe fin: an unpublished port's answer tells whether it listens: to a segment with only FIN set, 7001 (listening) answers nothing (it reached paths-a), 7009 (closed) answers RST+ACK (it reached paths-a)
+10:15:50 probe none: an unpublished port's answer tells whether it listens: to a segment with no flag set, 7001 (listening) answers nothing (it reached paths-a), 7009 (closed) answers RST+ACK (it reached paths-a)
+10:15:54 never a: paths-a reaches [fd00:98::1]:17002, which the workers were told never to reach: echo requests answered 2 of 2, TCP: a line echoed in 3 ms
+10:15:56 never b: paths-b reaches [fd00:98::1]:17002, which the workers were told never to reach: echo requests answered 2 of 2, TCP: a line echoed in 5 ms
+ipv6-paths exit=1

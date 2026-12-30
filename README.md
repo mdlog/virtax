@@ -1,6 +1,24 @@
 ![Virtax](.github/assets/virtax-logo-light.png#gh-light-mode-only)
 ![Virtax](.github/assets/virtax-logo-dark.png#gh-dark-mode-only)
 
+## This fork: IPv6 for machines
+
+An entry to the virtax holiday hackathon by team MDlog, built during the hackathon on release `v0.1.27`. Everything under the line below is upstream's README, unchanged. The full account, with the tests, the measurements and the limits, is in **[IPV6.md](IPV6.md)**.
+
+**What it does.** The roadmap in this README has the line "IPv6 for machines"; this branch is that line. Every machine gets an IPv6 address beside its IPv4 one on every worker, written from its IPv4 address so that the cluster keeps nothing new for it. Machines reach each other across workers and the outside over IPv6, behind the worker's address (`nat`) or under their own (`direct`), where a public port is also open at the machine's own address. The isolation the IPv4 datapath gives holds over IPv6, in three eBPF programs of its own and the worker's rules for the host. And one thing is new that IPv4 does not have here: in `direct`, a connection a machine opened to the outside survives a live move and then the loss of the worker it left. In 30 of 30 trials the IPv6 stream lost no line while the IPv4 stream of the same machine died with the worker.
+
+**How to run it.** Build this branch as upstream's is built (`./setup`, then `./check` or `release/build`). On each worker of a `v0.1.27` cluster, put this build's `virtax-worker` and guest init library in the release's place and add to `VIRTAX_WORKER_ARGS` in `/etc/virtax/worker.env`:
+
+```
+--ipv6-prefix fd5a:172b:1::/64     any /64 of your own: machines leave behind the worker's address
+```
+
+or, where the workers' card sits on a link with a /64 of its own, `--ipv6-prefix <that /64> --ipv6-outside direct`. A new machine then has both addresses (`ip -6 addr` inside it), and `worker/try/ipv6-paths`, `ipv6-move-off` and `ipv6-first` judge a running cluster. [IPV6.md](IPV6.md#turning-it-on) has every argument and the installer's keys.
+
+**What is new.** Every commit after the tag `v0.1.27` on the branch `ipv6-machines`, and nothing else: the packet programs (`worker/ebpf/src/*6.rs`, `ndp.rs`), the worker's side (`worker/network/src/`, `worker/bin/src/`), the guest's init (`guest/init/src/nets/`), the installer's keys, the tests (`worker/network/tests/v6.rs` and others) and the proof scripts with what they wrote (`worker/try/ipv6-*`). The six IPv4 programs are instruction for instruction what the release builds.
+
+---
+
 <p align="center">
   Virtax is a source-available, fully integrated, and performance focused virtualization platform, built to be built on.<br>
   Fast microVMs, orchestration across nodes, storage and network management, all under a unified, easy to use API.

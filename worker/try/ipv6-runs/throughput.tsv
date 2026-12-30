@@ -1,0 +1,13 @@
+run	way	family	Mbit_s	retransmits	tool
+1	a>b	IPv4	1472.3	3582	iperf3
+1	a>b	IPv6	1747.4	2190	iperf3
+1	b>a	IPv4	1045.7	8437	iperf3
+1	b>a	IPv6	1052.5	7538	iperf3
+2	a>b	IPv4	1687.5	1717	iperf3
+2	a>b	IPv6	1474.9	2435	iperf3
+2	b>a	IPv4	1038.4	7311	iperf3
+2	b>a	IPv6	1096.3	8082	iperf3
+3	a>b	IPv4	1663	1891	iperf3
+3	a>b	IPv6	1624	1882	iperf3
+3	b>a	IPv4	1096.9	8477	iperf3
+3	b>a	IPv6	1080.1	9170	iperf3
