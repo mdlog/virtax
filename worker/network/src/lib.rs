@@ -24,9 +24,9 @@ pub use entries::{egress_entries, lets_reach};
 pub use error::Error;
 pub use forward::{Dropping, look_at_the_forward_path};
 pub use model::{
-    Action, Block, CardName, ConnectedRoute, Connections, Edge, Egress, Endpoint, Flow, HostKind,
-    HostRoute, Ipv6, Ipv6Outside, NetRoute, NetworkId, Outside, OutsideFlow, Place, Ports,
-    Position, Protocol, PublicFlow, PublicRoute, ReplyRoute, Routes, Rule, Scope, Settings,
+    Action, Block, Block6, CardName, ConnectedRoute, Connections, Edge, Egress, Endpoint, Flow,
+    HostKind, HostRoute, Ipv6, Ipv6Outside, NetRoute, NetworkId, Outside, OutsideFlow, Place,
+    Ports, Position, Protocol, PublicFlow, PublicRoute, ReplyRoute, Routes, Rule, Scope, Settings,
     TapName, Target, Transport, Vni,
 };
 pub use naming::{

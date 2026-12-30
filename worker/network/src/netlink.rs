@@ -654,6 +654,32 @@ impl Netlink {
             .collect())
     }
 
+    /// The IPv6 addresses device `index` holds that reach further than its
+    /// own link, whatever the host makes of them (deprecated, still being
+    /// checked): each says a link the device is on.
+    pub(crate) fn beyond_the_link6(&mut self, index: u32) -> Result<Vec<Ipv6Addr>, Error> {
+        Ok(self
+            .every_address6()?
+            .into_iter()
+            .filter(|address| {
+                address.header.index == index
+                    && !matches!(
+                        address.header.scope,
+                        AddressScope::Link | AddressScope::Host
+                    )
+            })
+            .filter_map(|address| {
+                address
+                    .attributes
+                    .into_iter()
+                    .find_map(|attribute| match attribute {
+                        AddressAttribute::Address(IpAddr::V6(address)) => Some(address),
+                        _ => None,
+                    })
+            })
+            .collect())
+    }
+
     /// Whether device `index` has an IPv6 address the host chooses to send
     /// to the outside from: one of global scope, neither deprecated nor
     /// still being checked.

@@ -195,6 +195,14 @@ struct NodeFlags {
     /// `--outside` card when not given.
     #[arg(long = "ipv6-card", requires = "ipv6_prefix")]
     ipv6_card: Option<String>,
+    /// An IPv6 block no machine reaches by way of the outside, as
+    /// 2001:db8:aa::/48 with no bit set after its length; once for each.
+    /// The operator's own networks belong here, and the IPv6 subnets of
+    /// the cluster's nodes, which the cluster, naming its nodes by IPv4
+    /// alone, cannot know. The link of every address the card holds is
+    /// closed without being named.
+    #[arg(long = "ipv6-never", value_parser = ipv6_never, requires = "ipv6_prefix")]
+    ipv6_never: Vec<virtax_network::Block6>,
     #[arg(long, requires = "assets")]
     library: Option<String>,
     #[arg(long)]
@@ -384,6 +392,11 @@ fn ipv6_outside(text: &str) -> Result<virtax_network::Ipv6Outside, String> {
     }
 }
 
+fn ipv6_never(text: &str) -> Result<virtax_network::Block6, String> {
+    text.parse()
+        .map_err(|error: virtax_network::Error| error.to_string())
+}
+
 /// IPv6 for the machines as the flags give it: none without a prefix, and
 /// the `--outside` card where no card of its own is named.
 fn ipv6(flags: &NodeFlags) -> anyhow::Result<Option<virtax_network::Ipv6>> {
@@ -401,10 +414,18 @@ fn ipv6(flags: &NodeFlags) -> anyhow::Result<Option<virtax_network::Ipv6>> {
             "--ipv6-outside direct gives machines their own addresses on a card's link, and no card is named: --ipv6-card or --outside"
         );
     }
+    if flags.ipv6_never.len() > virtax_network::Ipv6::MOST_NEVER {
+        anyhow::bail!(
+            "--ipv6-never names {} blocks, and a worker keeps at most {} that no machine reaches by way of the outside",
+            flags.ipv6_never.len(),
+            virtax_network::Ipv6::MOST_NEVER
+        );
+    }
     Ok(Some(virtax_network::Ipv6 {
         prefix,
         outside: flags.ipv6_outside,
         card,
+        never: flags.ipv6_never.clone(),
     }))
 }
 

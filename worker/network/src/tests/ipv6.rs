@@ -18,6 +18,7 @@ fn with_ipv6(settings: &Settings, outside: Ipv6Outside, card: Option<&str>) -> S
             prefix: PREFIX,
             outside,
             card: card.map(|card| card.parse().expect("a card")),
+            never: Vec::new(),
         }),
         ..settings.clone()
     }
@@ -99,9 +100,10 @@ fn a_prefix_is_an_address_and_the_length_64_with_no_bit_of_a_machine_set() {
     );
 }
 
-#[test]
-fn direct_without_a_card_is_refused_before_anything_is_made() {
-    let opened = Network::open(Settings {
+/// A worker's settings with `ipv6`, whose pins are nowhere: one that is
+/// refused before anything is made never looks for them.
+fn nowhere(ipv6: Ipv6) -> Settings {
+    Settings {
         addresses: "10.64.0.0/10".parse().expect("a block"),
         gateway: Ipv4Addr::new(10, 64, 0, 1),
         this: THIS,
@@ -117,14 +119,124 @@ fn direct_without_a_card_is_refused_before_anything_is_made() {
         single_node: None,
         owners: None,
         single_node_ingress: false,
-        ipv6: Some(Ipv6 {
-            prefix: PREFIX,
-            outside: Ipv6Outside::Direct,
-            card: None,
-        }),
-    });
+        ipv6: Some(ipv6),
+    }
+}
+
+#[test]
+fn direct_without_a_card_is_refused_before_anything_is_made() {
+    let opened = Network::open(nowhere(Ipv6 {
+        prefix: PREFIX,
+        outside: Ipv6Outside::Direct,
+        card: None,
+        never: Vec::new(),
+    }));
     assert!(
         matches!(opened, Err(Error::NoCardForDirect)),
+        "{:?}",
+        opened.err()
+    );
+}
+
+/// The blocks `written`, as an operator names the ones no machine reaches.
+fn blocks(written: &[&str]) -> Vec<crate::Block6> {
+    written
+        .iter()
+        .map(|block| block.parse().expect("a block"))
+        .collect()
+}
+
+/// As many blocks as an operator names at most, and `more` beyond them.
+fn many_blocks(more: usize) -> Vec<crate::Block6> {
+    (0..Ipv6::MOST_NEVER + more)
+        .map(|block| {
+            format!("2001:db8:{:x}::/48", block + 0x100)
+                .parse()
+                .expect("a block")
+        })
+        .collect()
+}
+
+#[test]
+fn a_block_is_an_address_and_a_length_with_no_bit_set_after_it() {
+    let block: crate::Block6 = "2001:db8:aa::/48".parse().expect("a block");
+    assert_eq!(block.address(), ip("2001:db8:aa::"));
+    assert_eq!(block.prefix(), 48);
+    assert_eq!(block.to_string(), "2001:db8:aa::/48");
+    assert_eq!(
+        "2001:0db8:00aa:0000::/48".parse::<crate::Block6>().ok(),
+        Some(block)
+    );
+    for written in [
+        "::/0",
+        "2001:db8::1/128",
+        "fd00:ec2::/32",
+        "2001:db8:aa::/47",
+    ] {
+        let block: crate::Block6 = written.parse().expect("a block");
+        assert_eq!(block.to_string(), written);
+    }
+    // An address written where a block is meant is refused with the block
+    // it lies in, and not taken for that block.
+    for (written, lies_in) in [
+        ("fd00:ec2::254/32", "fd00:ec2::/32"),
+        ("2001:db8:ab::/47", "2001:db8:aa::/47"),
+        ("2001:db8::1/127", "2001:db8::/127"),
+        ("8000::/0", "::/0"),
+    ] {
+        let refused = written.parse::<crate::Block6>().expect_err("bits");
+        assert!(
+            matches!(&refused, Error::Block6Bits { block, .. } if block.to_string() == lies_in),
+            "{refused}"
+        );
+        assert!(
+            refused
+                .to_string()
+                .contains(&format!("it is an address in {lies_in}")),
+            "{refused}"
+        );
+    }
+    for written in [
+        "2001:db8::/129",
+        "2001:db8::/-1",
+        "2001:db8::/",
+        "2001:db8::",
+        "2001:db8::/64/64",
+        "10.64.0.0/10",
+        "all",
+    ] {
+        let refused = written.parse::<crate::Block6>().expect_err("unreadable");
+        assert!(matches!(refused, Error::Block6(_)), "{written}: {refused}");
+    }
+    // The block an address lies in, whatever it has set after the length.
+    let address = ip("2001:db8:5:0:1234::7");
+    assert_eq!(
+        crate::Block6::of(address, 64).to_string(),
+        "2001:db8:5::/64"
+    );
+    assert_eq!(crate::Block6::of(address, 0).to_string(), "::/0");
+    assert_eq!(
+        crate::Block6::of(address, 200).to_string(),
+        "2001:db8:5:0:1234::7/128"
+    );
+}
+
+#[test]
+fn more_blocks_than_the_programs_keep_are_refused_before_anything_is_made() {
+    let opened = Network::open(nowhere(Ipv6 {
+        prefix: PREFIX,
+        outside: Ipv6Outside::Nat,
+        card: None,
+        never: many_blocks(1),
+    }));
+    assert!(
+        matches!(
+            opened,
+            Err(Error::TooManyNever6 {
+                named: 256,
+                most: 255
+            })
+        ),
         "{:?}",
         opened.err()
     );
@@ -476,6 +588,7 @@ fn the_table_for_ipv6_translates_what_machines_send_out_by_the_card_and_lets_onl
         prefix: PREFIX,
         outside: Ipv6Outside::Nat,
         card: Some("eth0".parse().expect("a card")),
+        never: Vec::new(),
     };
     assert_eq!(
         written_by(made.path(), || crate::outside::keep6(
@@ -513,6 +626,7 @@ fn the_table_for_ipv6_on_the_cards_link_translates_nothing_and_lets_the_outside_
         prefix: PREFIX,
         outside: Ipv6Outside::Direct,
         card: Some("eth0".parse().expect("a card")),
+        never: Vec::new(),
     };
     let to_machines = "add rule ip6 virtax-net forward oifname \"virtax-net0\"";
     let rules = format!(
@@ -554,6 +668,7 @@ fn the_table_for_ipv6_on_the_cards_link_is_held_only_with_the_ports_it_was_writt
         prefix: PREFIX,
         outside: Ipv6Outside::Direct,
         card: Some("eth0".parse().expect("a card")),
+        never: Vec::new(),
     };
     let held = |listed: &str, published: &BTreeSet<crate::outside::Published6>| {
         std::fs::write(made.path().join("listed"), listed).expect("listed");
@@ -616,6 +731,7 @@ fn the_table_for_ipv6_is_held_only_as_it_was_written() {
         prefix: PREFIX,
         outside: Ipv6Outside::Nat,
         card: Some("eth0".parse().expect("a card")),
+        never: Vec::new(),
     };
     let held = |listed: Option<&str>| {
         let path = made.path().join("listed");
@@ -1056,6 +1172,181 @@ fn the_hosts_tracking_of_a_connection_over_ipv6_is_forgotten_by_its_address() {
     });
 }
 
+/// The blocks the programs hold that no machine reaches over IPv6 by way of
+/// the outside, as they are written, in order.
+fn never6(network: &mut Network) -> Vec<String> {
+    let never: LpmTrie<_, v6::Address6, u8> =
+        LpmTrie::try_from(network.ebpf.map_mut(names::NEVER6).expect("the map")).expect("a trie");
+    let mut held: Vec<String> = never
+        .keys()
+        .map(|key| {
+            let key = key.expect("a key");
+            let length = u8::try_from(key.prefix_len()).expect("a length");
+            crate::Block6::of(Ipv6Addr::from(key.data()), length).to_string()
+        })
+        .collect();
+    held.sort();
+    held
+}
+
+/// Whether the programs find `address` under a block no machine reaches,
+/// asked as they ask: the longest block it lies in, if any.
+fn never_reached(network: &mut Network, address: &str) -> bool {
+    let never: LpmTrie<_, v6::Address6, u8> =
+        LpmTrie::try_from(network.ebpf.map_mut(names::NEVER6).expect("the map")).expect("a trie");
+    never
+        .get(&aya::maps::lpm_trie::Key::new(128, ip(address).octets()), 0)
+        .is_ok()
+}
+
+fn ip(written: &str) -> Ipv6Addr {
+    written.parse().expect("an address")
+}
+
+/// `settings` with `never` for the blocks its operator names.
+fn naming(mut settings: Settings, never: Vec<crate::Block6>) -> Settings {
+    if let Some(ipv6) = &mut settings.ipv6 {
+        ipv6.never = never;
+    }
+    settings
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn no_machine_reaches_the_built_in_blocks_the_named_ones_and_the_links_of_the_cards_addresses() {
+    isolated("ipv6-never", |settings| {
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink
+            .make_pair("vx-six-nv", "vx-six-nvp")
+            .expect("a card");
+        let card = system::index("vx-six-nv").expect("the card");
+        netlink.set(card, Change::Up).expect("the card up");
+        // The card holds an address on a link of many, one alone, with
+        // which it reaches its neighbours through a router, and the one
+        // every device makes for its link, which says no link beyond it.
+        for address in ["2001:db8:5::7/64", "fd12:3456:789a:1::9/128"] {
+            ip6(&["addr", "add", address, "dev", "vx-six-nv", "nodad"]);
+        }
+        ip6(&["addr", "add", "fe80::7/64", "dev", "vx-six-nv", "nodad"]);
+        let named = blocks(&["2001:db8:aa::/48", "2001:db8:5::/64"]);
+        let mut network = Network::open(naming(
+            with_ipv6(&settings, Ipv6Outside::Nat, Some("vx-six-nv")),
+            named,
+        ))
+        .expect("the network opens");
+        assert_eq!(
+            never6(&mut network),
+            [
+                "2001:db8:5::/64",
+                "2001:db8:aa::/48",
+                "fd00:ec2::/32",
+                "fd12:3456:789a:1::/64"
+            ]
+        );
+        // As the programs ask: a node on the card's link, one beside the
+        // card's lone address, a host the operator named, and where a
+        // cloud answers an instance for its metadata.
+        for address in [
+            "2001:db8:5::1",
+            "fd12:3456:789a:1:ffff::1",
+            "2001:db8:aa:1::1",
+            "fd00:ec2::254",
+        ] {
+            assert!(never_reached(&mut network, address), "{address}");
+        }
+        for address in [
+            "2001:db8:6::1",
+            "fd12:3456:789a:2::1",
+            "fe80::1",
+            "2606:4700::1",
+        ] {
+            assert!(!never_reached(&mut network, address), "{address}");
+        }
+
+        // The card comes to a link and leaves another: a look follows it.
+        ip6(&[
+            "addr",
+            "add",
+            "2001:db8:7::7/64",
+            "dev",
+            "vx-six-nv",
+            "nodad",
+        ]);
+        ip6(&["addr", "del", "fd12:3456:789a:1::9/128", "dev", "vx-six-nv"]);
+        network.keep_never6();
+        assert_eq!(
+            never6(&mut network),
+            [
+                "2001:db8:5::/64",
+                "2001:db8:7::/64",
+                "2001:db8:aa::/48",
+                "fd00:ec2::/32"
+            ]
+        );
+        // A link the operator named as well stays when the card's address
+        // on it goes, and every block that is not a link of the card's
+        // stays when the card itself goes.
+        ip6(&["addr", "del", "2001:db8:5::7/64", "dev", "vx-six-nv"]);
+        network.keep_never6();
+        assert!(never_reached(&mut network, "2001:db8:5::1"));
+        netlink.remove(card).expect("the card goes");
+        network.keep_never6();
+        assert_eq!(
+            never6(&mut network),
+            ["2001:db8:5::/64", "2001:db8:aa::/48", "fd00:ec2::/32"]
+        );
+        drop(network);
+
+        // A worker that starts again with other blocks named keeps those:
+        // what the run before kept for a block no longer named goes, and
+        // what every cluster has stays.
+        let mut network = Network::open(naming(
+            with_ipv6(&settings, Ipv6Outside::Nat, None),
+            blocks(&["2001:db8:bb::/48"]),
+        ))
+        .expect("the network opens again");
+        assert_eq!(never6(&mut network), ["2001:db8:bb::/48", "fd00:ec2::/32"]);
+        assert!(!never_reached(&mut network, "2001:db8:aa:1::1"));
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_card_whose_link_the_programs_have_no_room_for_leaves_the_worker_ipv4_alone() {
+    isolated("ipv6-never-full", |settings| {
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink
+            .make_pair("vx-six-nf", "vx-six-nfp")
+            .expect("a card");
+        ip6(&[
+            "addr",
+            "add",
+            "2001:db8:5::7/64",
+            "dev",
+            "vx-six-nf",
+            "nodad",
+        ]);
+        // As many blocks named as the programs keep: with no card, they
+        // are all kept beside the ones every cluster has.
+        let mut network = Network::open(naming(
+            with_ipv6(&settings, Ipv6Outside::Nat, None),
+            many_blocks(0),
+        ))
+        .expect("the network opens");
+        assert_eq!(network.ipv6_prefix(), Some(PREFIX));
+        assert_eq!(never6(&mut network).len(), maps::most::NEVER6 as usize);
+        drop(network);
+        // With a card, its link has no room: a machine would reach the
+        // card's neighbours by way of the outside, so none has IPv6.
+        let network = Network::open(naming(
+            with_ipv6(&settings, Ipv6Outside::Nat, Some("vx-six-nf")),
+            many_blocks(0),
+        ))
+        .expect("the network opens");
+        assert_eq!(network.ipv6_prefix(), None);
+    });
+}
+
 const PSH: u8 = 0x08;
 const URG: u8 = 0x20;
 
@@ -1194,6 +1485,7 @@ ip -n {m} route add default via {gateway}",
         prefix: PREFIX,
         outside: Ipv6Outside::Direct,
         card: Some("card".parse().expect("a card")),
+        never: Vec::new(),
     };
     // The machine listens at a port a public port points at and at one
     // none points at; at a third nothing listens.
