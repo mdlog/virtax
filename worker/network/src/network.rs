@@ -254,6 +254,13 @@ pub struct Network {
     /// The machines' ports the host's table for IPv6 was last written to
     /// let the outside open flows to.
     published6: BTreeSet<outside::Published6>,
+    /// What the worker last said of its own accord over IPv6 to each of
+    /// the cluster's machines tapped here, by its tap's index and its
+    /// address: true for the router's advertisement, false for the
+    /// question whether it holds its address
+    /// ([`Network::due_to_the_machines`]). A tap made anew has another
+    /// index, and is said nothing yet.
+    said6: BTreeMap<(u32, Address), bool>,
     /// The tunnel device to the fabric, when this host is an endpoint of one
     /// and the programs for it were taken.
     fabric: Option<u32>,
@@ -379,6 +386,17 @@ struct ConnectedApplied {
     here: BTreeSet<Vni>,
     tapped: BTreeSet<Vni>,
     connected: Vec<ConnectedRoute>,
+}
+
+/// What a worker is due to say over IPv6 to the cluster's machines tapped
+/// on it, as [`Network::due_to_the_machines`] has it: each frame with the
+/// index of the tap to send it out of.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Due6 {
+    /// The router's advertisement, to a machine the programs noted.
+    pub advertisements: Vec<(u32, [u8; advertise::FRAME])>,
+    /// The question whether it holds its address, to one they did not.
+    pub questions: Vec<(u32, [u8; advertise::QUESTION])>,
 }
 
 /// What a worker last wrote on the host for its machines' IPv6, as
@@ -640,6 +658,7 @@ impl Network {
             ipv6_unkept: false,
             here6: None,
             published6: BTreeSet::new(),
+            said6: BTreeMap::new(),
             fabric: None,
             fabric_links: Vec::new(),
             links_unwritten: false,
@@ -1585,16 +1604,12 @@ impl Network {
         )
     }
 
-    /// The cluster's devices tapped here that asked for a router over IPv6
-    /// ([`names::ASKED6`]), each as its tap's index and its address: the
-    /// ones the worker goes on advertising to. One that never asked, or
-    /// asked from another address than the one the programs let through,
-    /// is not among them, and stays on IPv4. None on a worker that carries
-    /// no IPv6.
-    pub fn asked_for_a_router(&mut self) -> Result<Vec<(u32, Ipv4Addr)>, Error> {
-        if self.ipv6.is_none() {
-            return Ok(Vec::new());
-        }
+    /// The cluster's devices tapped here, each as its tap's index and its
+    /// address, and whether the programs noted that it speaks IPv6
+    /// ([`names::ASKED6`]): it asked for a router here, or answered the
+    /// worker's question. A net of a connected network is not among them:
+    /// no machine has IPv6 there.
+    fn tapped_for_ipv6(&mut self) -> Result<Vec<(u32, Address, bool)>, Error> {
         let taps: Vec<(u32, Address)> = table::<u32, maps::Tap>(&mut self.ebpf, names::TAPS)?
             .iter()
             .map(|entry| entry.map(|(index, tap)| (index, tap.address)))
@@ -1606,33 +1621,79 @@ impl Network {
         let asked = table::<Address, u64>(&mut self.ebpf, names::ASKED6)?;
         let mut tapped = Vec::new();
         for (index, address) in taps {
-            if last_seen(&asked, &address, names::ASKED6)?.is_some() {
-                tapped.push((index, Ipv4Addr::from(address)));
-            }
+            let noted = last_seen(&asked, &address, names::ASKED6)?.is_some();
+            tapped.push((index, address, noted));
         }
         Ok(tapped)
     }
 
-    /// The router's advertisement again for every machine here that asked
-    /// for a router, each as its tap's index and the frame to send out of
-    /// it ([`advertise::send`]), which a caller does with no lock of the
-    /// network's held. A machine asks only as its link comes up, and what
-    /// it learned of the answer runs out: the worker says the same answer
-    /// again before then.
-    pub fn advertisements_due(&mut self) -> Result<Vec<(u32, [u8; advertise::FRAME])>, Error> {
-        let Some(ipv6) = self.ipv6.clone() else {
+    /// The cluster's devices tapped here that the programs noted
+    /// ([`names::ASKED6`]), each as its tap's index and its address: the
+    /// ones the worker goes on advertising to. One that never asked for a
+    /// router nor answered the worker's question, or did from another
+    /// address than the one the programs let through, is not among them,
+    /// and stays on IPv4. None on a worker that carries no IPv6.
+    pub fn asked_for_a_router(&mut self) -> Result<Vec<(u32, Ipv4Addr)>, Error> {
+        if self.ipv6.is_none() {
             return Ok(Vec::new());
+        }
+        Ok(self
+            .tapped_for_ipv6()?
+            .into_iter()
+            .filter(|(.., noted)| *noted)
+            .map(|(index, address, _)| (index, Ipv4Addr::from(address)))
+            .collect())
+    }
+
+    /// What is due to be said over IPv6 to the cluster's machines tapped
+    /// here, each as its tap's index and the frame to send out of it
+    /// ([`advertise::send`]), which a caller does with no lock of the
+    /// network's held. Nothing on a worker that carries no IPv6.
+    ///
+    /// A machine the programs noted is said the router's advertisement: it
+    /// asks for a router only as its link comes up, and what it learned of
+    /// the answer runs out. A machine they did not note is asked whether it
+    /// holds the address the worker expects of it ([`advertise::question`]).
+    /// One that woke or moved onto this worker is such a machine: its link
+    /// never went down, so it asks nothing here, and it was noted on the
+    /// worker it asked at. A guest that holds the address answers, the
+    /// program at its tap notes it, and it is said the advertisement the
+    /// next time. One that does not speak IPv6 answers nothing.
+    ///
+    /// With `every`, each machine is said the one or the other: the
+    /// worker's round. Without, a machine is said only what it has not
+    /// been said yet: the question where its tap is new since the last
+    /// time, the advertisement where it was noted since it was asked. So a
+    /// machine that comes to this worker is asked the next time, and
+    /// advertised to the time after its answer, with no wait for the round.
+    pub fn due_to_the_machines(&mut self, every: bool) -> Result<Due6, Error> {
+        let Some(ipv6) = self.ipv6.clone() else {
+            return Ok(Due6::default());
         };
         let advertisement = self.advertisement(&ipv6);
         let gateway = self.settings.gateway.octets();
-        Ok(self
-            .asked_for_a_router()?
-            .into_iter()
-            .map(|(tap, address)| {
-                let to = maps::hardware(address.octets());
-                (tap, advertise::frame(to, gateway, &advertisement))
-            })
-            .collect())
+        let tapped = self.tapped_for_ipv6()?;
+        let here: BTreeSet<(u32, Address)> = tapped
+            .iter()
+            .map(|(index, address, _)| (*index, *address))
+            .collect();
+        self.said6.retain(|said, _| here.contains(said));
+        let mut due = Due6::default();
+        for (index, address, noted) in tapped {
+            if !every && self.said6.get(&(index, address)) == Some(&noted) {
+                continue;
+            }
+            self.said6.insert((index, address), noted);
+            if noted {
+                let to = maps::hardware(address);
+                due.advertisements
+                    .push((index, advertise::frame(to, gateway, &advertisement)));
+            } else {
+                due.questions
+                    .push((index, advertise::question(gateway, address)));
+            }
+        }
+        Ok(due)
     }
 
     /// The prefix the machines' addresses over IPv6 are under, on a worker

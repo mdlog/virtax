@@ -1222,8 +1222,9 @@ struct Shared<C, P> {
     outside_unread: AtomicBool,
     /// The same of the table for the machines' IPv6.
     ipv6_unread: AtomicBool,
-    /// When the machines that asked for a router over IPv6 were last said
-    /// its advertisement again.
+    /// When every machine here was last said over IPv6 what is due to it:
+    /// the router's advertisement again, or the question whether it holds
+    /// its address.
     advertised: Mutex<Option<Instant>>,
     routed: Mutex<Option<virtax_network::Routes>>,
     /// The addresses whose connections are to be forgotten, and where the
@@ -2366,7 +2367,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             None => self.look_applies.store(true, Ordering::SeqCst),
         }
         self.look_at_ipv6(network);
-        self.advertise_again(network);
+        self.say_to_the_machines(network);
         let written = network
             .lock()
             .expect("the network is not poisoned")
@@ -2443,47 +2444,68 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
-    /// Says the router's advertisement again to every machine here that
-    /// asked for a router over IPv6, at most every [`ADVERTISED_EVERY`] and
-    /// once as the worker starts: which machines is taken under the
-    /// network's lock, and each frame is sent out of its machine's tap
-    /// with none held.
-    fn advertise_again(&self, network: &Mutex<virtax_network::Network>) {
-        {
+    /// Says over IPv6 what is due to the cluster's machines here
+    /// ([`virtax_network::Network::due_to_the_machines`]): the router's
+    /// advertisement to a machine the programs noted, and to one they did
+    /// not the question whether it holds its address. To every machine at
+    /// most every [`ADVERTISED_EVERY`] and once as the worker starts; at
+    /// each look between, to a machine that came to this worker since the
+    /// last, and to one that answered the question since. Which machines
+    /// is taken under the network's lock, and each frame is sent out of its
+    /// machine's tap with none held.
+    fn say_to_the_machines(&self, network: &Mutex<virtax_network::Network>) {
+        let every = {
             let mut advertised = lock(&self.advertised);
-            if advertised.is_some_and(|at| at.elapsed() < ADVERTISED_EVERY) {
-                return;
+            let every = advertised.is_none_or(|at| at.elapsed() >= ADVERTISED_EVERY);
+            if every {
+                *advertised = Some(Instant::now());
             }
-            *advertised = Some(Instant::now());
-        }
+            every
+        };
         let due = network
             .lock()
             .expect("the network is not poisoned")
-            .advertisements_due();
+            .due_to_the_machines(every);
         let due = match due {
             Ok(due) => due,
-            Err(error) => {
+            Err(error) if every => {
                 tracing::warn!(
-                    "the machines that asked for a router over IPv6 cannot be listed, and none is said its advertisement again until the next time: {error:#}"
+                    "what is due to the machines over IPv6 cannot be listed: none is said its router's advertisement again, and none is asked whether it holds its address, until the next time: {error:#}"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::debug!(
+                    "what is due to the machines over IPv6 cannot be listed: {error:#}"
                 );
                 return;
             }
         };
+        let frames = due
+            .advertisements
+            .iter()
+            .map(|(tap, frame)| (*tap, &frame[..]))
+            .chain(due.questions.iter().map(|(tap, frame)| (*tap, &frame[..])));
         let mut unsent = 0usize;
-        for (tap, frame) in &due {
+        for (tap, frame) in frames {
             // A tap that is down takes no frame, and its machine does not
-            // run to hear one: it asks again as its link comes up, or
-            // hears the next.
-            if let Err(error) = virtax_network::advertise::send(*tap, frame) {
-                tracing::debug!(tap, "the router's advertisement is not sent: {error}");
+            // run to hear one: it asks for a router as its link comes up,
+            // or hears the next.
+            if let Err(error) = virtax_network::advertise::send(tap, frame) {
+                tracing::debug!(
+                    tap,
+                    "what is due to a machine over IPv6 is not sent: {error}"
+                );
                 unsent += 1;
             }
         }
-        if !due.is_empty() {
+        if !due.advertisements.is_empty() || !due.questions.is_empty() {
             tracing::debug!(
-                machines = due.len(),
+                advertised = due.advertisements.len(),
+                asked = due.questions.len(),
                 unsent,
-                "the router's advertisement is said again to the machines that asked for a router over IPv6"
+                every,
+                "the machines here are said the router's advertisement again, those the programs noted, and asked whether they hold their address over IPv6, the others"
             );
         }
     }
@@ -2698,7 +2720,8 @@ const OUTSIDE_LOOKED_EVERY: Duration = Duration::from_secs(30);
 /// How often a machine that asked for a router over IPv6 is said the
 /// router's advertisement again: it asks once, as its link comes up, and
 /// what it learned of the answer runs out with the lifetimes the answer
-/// gives, each many times this.
+/// gives, each many times this. As often, a machine the worker has not
+/// heard speak IPv6 is asked whether it holds its address.
 const ADVERTISED_EVERY: Duration = Duration::from_secs(600);
 
 /// A machine found running in `socket`'s vmm, which is not starting now.

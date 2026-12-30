@@ -934,7 +934,10 @@ fn the_largest_packet_said_to_the_machines_and_routed_to_them_is_the_one_the_wor
             .expect("the map of those that asked")
             .insert(&[10, 0, 0, 2], &1, 0)
             .expect("asked");
-        let due = network.advertisements_due().expect("due");
+        let due = network
+            .due_to_the_machines(true)
+            .expect("due")
+            .advertisements;
         assert_eq!(due.len(), 1);
         let frame = due[0].1;
         assert_eq!(
@@ -1088,7 +1091,13 @@ fn a_machine_that_asked_for_a_router_is_advertised_to_until_its_address_is_anoth
             GATEWAY.octets(),
             &v6::router_advertisement(&PREFIX, GATEWAY.octets(), 1450),
         );
-        assert_eq!(network.advertisements_due().expect("due"), [(index, frame)]);
+        assert_eq!(
+            network
+                .due_to_the_machines(true)
+                .expect("due")
+                .advertisements,
+            [(index, frame)]
+        );
         // What a machine asked is kept over a start of the worker, and
         // while its address is its own: a wake asks nothing again.
         drop(network);
@@ -1128,8 +1137,137 @@ fn a_worker_with_no_ipv6_advertises_to_no_machine_whatever_an_earlier_run_noted(
             .insert(&asked.octets(), &1, 0)
             .expect("noted");
         assert!(network.asked_for_a_router().expect("listed").is_empty());
-        assert!(network.advertisements_due().expect("due").is_empty());
+        assert_eq!(
+            network.due_to_the_machines(true).expect("due"),
+            crate::Due6::default()
+        );
         assert_eq!(network.ipv6_prefix(), None);
+    });
+}
+
+/// What is due to the machines, in the order of their taps.
+fn due(network: &mut Network, every: bool) -> crate::Due6 {
+    let mut due = network.due_to_the_machines(every).expect("due");
+    due.advertisements.sort();
+    due.questions.sort();
+    due
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_machine_the_programs_did_not_note_is_asked_for_its_address_and_advertised_to_once_they_did() {
+    isolated("ipv6-round", |settings| {
+        let settings = with_ipv6(&settings, Ipv6Outside::Nat, None);
+        let mut network = Network::open(settings).expect("the network opens");
+        let gateway = GATEWAY.octets();
+        let advertisement = |to: Ipv4Addr| {
+            crate::advertise::frame(
+                maps::hardware(to.octets()),
+                gateway,
+                &v6::router_advertisement(&PREFIX, gateway, 1450),
+            )
+        };
+        let question = |to: Ipv4Addr| crate::advertise::question(gateway, to.octets());
+        let note = |network: &mut Network, address: Ipv4Addr| {
+            table::<Address, u64>(&mut network.ebpf, names::ASKED6)
+                .expect("the map")
+                .insert(&address.octets(), &1, 0)
+                .expect("noted");
+        };
+        let nothing = crate::Due6::default();
+
+        // One machine that asked for a router here, one that came from
+        // another worker and asked nothing, and a net of a connected
+        // network, which has no IPv6.
+        let asked = Ipv4Addr::new(10, 0, 0, 2);
+        let came = Ipv4Addr::new(10, 0, 0, 3);
+        let first = network
+            .tap(&tap("vx-six-r1"), Scope::Cluster, asked)
+            .expect("the tap");
+        let second = network
+            .tap(&tap("vx-six-r2"), Scope::Cluster, came)
+            .expect("the tap");
+        network
+            .tap(&tap("vx-six-r3"), evpn(), Ipv4Addr::new(10, 0, 0, 4))
+            .expect("the tap of a connected network's net");
+        note(&mut network, asked);
+
+        // The round: the advertisement to the one, the question to the
+        // other, nothing to the third.
+        let round = crate::Due6 {
+            advertisements: vec![(first, advertisement(asked))],
+            questions: vec![(second, question(came))],
+        };
+        assert_eq!(due(&mut network, true), round);
+        assert_eq!(due(&mut network, false), nothing, "said, until the round");
+        // The machine answers and the program at its tap notes it: its
+        // advertisement follows the next time, once.
+        note(&mut network, came);
+        assert_eq!(
+            due(&mut network, false),
+            crate::Due6 {
+                advertisements: vec![(second, advertisement(came))],
+                questions: Vec::new(),
+            }
+        );
+        assert_eq!(due(&mut network, false), nothing);
+
+        // A machine that comes to this worker is asked the next time, with
+        // no wait for the round; one that says nothing is not asked again
+        // before it.
+        let silent = Ipv4Addr::new(10, 0, 0, 5);
+        let third = network
+            .tap(&tap("vx-six-r4"), Scope::Cluster, silent)
+            .expect("the tap");
+        assert_eq!(
+            due(&mut network, false),
+            crate::Due6 {
+                advertisements: Vec::new(),
+                questions: vec![(third, question(silent))],
+            }
+        );
+        assert_eq!(due(&mut network, false), nothing);
+
+        // A machine that wakes here has its tap made anew: noted as it was,
+        // it is said the advertisement the next time, which what it learned
+        // before it slept may have run out without.
+        network.untap(&tap("vx-six-r1")).expect("untapped");
+        assert_eq!(due(&mut network, false), nothing);
+        let woken = network
+            .tap(&tap("vx-six-r5"), Scope::Cluster, asked)
+            .expect("the tap made anew");
+        assert_eq!(
+            due(&mut network, false),
+            crate::Due6 {
+                advertisements: vec![(woken, advertisement(asked))],
+                questions: Vec::new(),
+            }
+        );
+
+        // A note that is gone (the address is another machine's now) has
+        // the machine asked again.
+        table::<Address, u64>(&mut network.ebpf, names::ASKED6)
+            .expect("the map")
+            .remove(&came.octets())
+            .expect("forgotten");
+        assert_eq!(
+            due(&mut network, false),
+            crate::Due6 {
+                advertisements: Vec::new(),
+                questions: vec![(second, question(came))],
+            }
+        );
+
+        // And the round says to every machine what is due to it now.
+        let mut questions = vec![(second, question(came)), (third, question(silent))];
+        questions.sort();
+        assert_eq!(
+            due(&mut network, true),
+            crate::Due6 {
+                advertisements: vec![(woken, advertisement(asked))],
+                questions,
+            }
+        );
     });
 }
 

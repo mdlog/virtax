@@ -148,6 +148,9 @@ pub const ROUTER_ADVERTISEMENT: usize = IPV6_HEADER + 64;
 /// A neighbour advertisement's length after the Ethernet header.
 pub const NEIGHBOUR_ADVERTISEMENT: usize = IPV6_HEADER + 32;
 
+/// A neighbour solicitation's length after the Ethernet header.
+pub const NEIGHBOUR_SOLICITATION: usize = IPV6_HEADER + 32;
+
 /// The seconds a machine keeps the gateway as its router after one
 /// advertisement, the most the field holds: about eighteen hours. The worker
 /// advertises again long before.
@@ -275,6 +278,26 @@ pub const fn neighbour_advertisement(
     packet[message + 4] = ROUTER_SOLICITED_OVERRIDE;
     packet = copy(packet, message + 8, asked);
     packet[message + 24] = TARGET_HARDWARE;
+    packet[message + 25] = 1;
+    packet = copy(packet, message + 26, &at);
+    summed(packet)
+}
+
+/// The question whether `asked` is still held on the link, after the
+/// Ethernet header: put to the address itself and not to every node that
+/// might hold it, as a neighbour asks an address it already knows (RFC 4861,
+/// 7.2.2), from `from`, which is at the hardware address `at`. The one that
+/// holds `asked` answers `from` there, with no question back.
+pub const fn neighbour_solicitation(
+    asked: &Address6,
+    from: &Address6,
+    at: Hardware,
+) -> [u8; NEIGHBOUR_SOLICITATION] {
+    let mut packet = header([0u8; NEIGHBOUR_SOLICITATION], from, asked);
+    let message = IPV6_HEADER;
+    packet[message] = kind::NEIGHBOUR_SOLICITATION;
+    packet = copy(packet, message + 8, asked);
+    packet[message + 24] = SOURCE_HARDWARE;
     packet[message + 25] = 1;
     packet = copy(packet, message + 26, &at);
     summed(packet)
@@ -432,12 +455,38 @@ mod tests {
     }
 
     #[test]
+    fn the_neighbour_solicitation_byte_for_byte() {
+        let asked = link_local(MACHINE);
+        let from = link_local(GATEWAY);
+        let packet = neighbour_solicitation(&asked, &from, hardware(GATEWAY));
+        #[rustfmt::skip]
+        let wanted: [u8; NEIGHBOUR_SOLICITATION] = [
+            // IPv6: 32 bytes of ICMPv6, hop limit 255, fe80::aff:fe40:1 → fe80::aff:fe40:2
+            0x60, 0, 0, 0, 0, 32, 58, 255,
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0xff, 0xfe, 0x40, 0x00, 0x01,
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0xff, 0xfe, 0x40, 0x00, 0x02,
+            // neighbour solicitation, its checksum worked out by hand
+            135, 0, 0x54, 0x1b, 0, 0, 0, 0,
+            // who has fe80::aff:fe40:2
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0xff, 0xfe, 0x40, 0x00, 0x02,
+            // the asker's hardware address: the gateway's
+            1, 1, 0x02, 0x00, 0x0a, 0x40, 0x00, 0x01,
+        ];
+        assert_eq!(packet, wanted);
+        assert_eq!(left_over(&packet), 0);
+    }
+
+    #[test]
     fn a_checksum_is_right_whatever_the_addresses() {
         for last in 0..=255u8 {
             let asked = global(&PREFIX, [10, 64, last, 255 - last]);
             let to = global(&PREFIX, [10, 65, 255 - last, last]);
             assert_eq!(
                 left_over(&neighbour_advertisement(&asked, hardware(GATEWAY), &to)),
+                0
+            );
+            assert_eq!(
+                left_over(&neighbour_solicitation(&asked, &to, hardware(GATEWAY))),
                 0
             );
             let prefix = [0x20, 0x01, 0x0d, 0xb8, last, 0xff, 0xff, last];
