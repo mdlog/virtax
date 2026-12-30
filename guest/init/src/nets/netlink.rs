@@ -314,6 +314,19 @@ impl Netlink {
         ))
     }
 
+    /// Asks for the link `index` alone, wanting nothing of the answer. Before
+    /// it answers for one link, a kernel from Linux 6.8 on acts on what that
+    /// link's coming up or going down left for its link watch, which may
+    /// otherwise wait a second; an older kernel only answers, and so does a
+    /// listing of every link.
+    pub fn caught_up(&mut self, index: u32) -> io::Result<()> {
+        self.ask(Message::new(
+            RTM_GETLINK,
+            NLM_F_REQUEST | NLM_F_ACK,
+            &link_body(index, 0, 0),
+        ))
+    }
+
     pub fn hardware(&mut self, index: u32, mac: [u8; 6]) -> io::Result<()> {
         self.ask(
             Message::new(
