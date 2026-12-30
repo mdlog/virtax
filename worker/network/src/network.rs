@@ -26,7 +26,7 @@ use crate::{
     NetRoute, OutsideFlow, Place, Position, PublicFlow, ReplyRoute, Routes, Scope, Settings,
     TapName, Vni,
 };
-use crate::{advertise, boundary, naming, outside};
+use crate::{advertise, announce, boundary, naming, outside};
 
 pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
@@ -244,6 +244,16 @@ pub struct Network {
     /// Whether the host's address and routes for IPv6 could not be kept at
     /// the last try: said once, and once more when they are kept again.
     ipv6_unkept: bool,
+    /// The cluster's machines on this worker, where they have their own
+    /// addresses on the card's link: each has a route by the worker's
+    /// device and is answered for on the card. None until the first apply
+    /// says which they are: what an earlier run routed and answered for
+    /// stays until then, so that a start of the worker takes no machine
+    /// off the link.
+    here6: Option<BTreeSet<Ipv4Addr>>,
+    /// The machines' ports the host's table for IPv6 was last written to
+    /// let the outside open flows to.
+    published6: BTreeSet<outside::Published6>,
     /// The tunnel device to the fabric, when this host is an endpoint of one
     /// and the programs for it were taken.
     fabric: Option<u32>,
@@ -372,12 +382,14 @@ struct ConnectedApplied {
 }
 
 /// What a worker last wrote on the host for its machines' IPv6, as
-/// [`Network::ipv6_written`] has it: the table, and the card as the kernel
-/// numbered it when the programs were told of it.
+/// [`Network::ipv6_written`] has it: the table with the machines' ports it
+/// lets the outside open flows to, and the card as the kernel numbered it
+/// when the programs were told of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ipv6Written {
     pub(crate) ipv6: Ipv6,
     pub(crate) card: Option<u32>,
+    pub(crate) published: BTreeSet<outside::Published6>,
 }
 
 /// What a tap was set up as: the device's index, its program attached to
@@ -626,6 +638,8 @@ impl Network {
             ipv6,
             card6: None,
             ipv6_unkept: false,
+            here6: None,
+            published6: BTreeSet::new(),
             fabric: None,
             fabric_links: Vec::new(),
             links_unwritten: false,
@@ -1222,7 +1236,16 @@ impl Network {
         let Some(ipv6) = self.ipv6.clone() else {
             return Ok(());
         };
-        outside::keep6(&ipv6, DEVICE)?;
+        // The ports the outside may open flows to stay open over a start of
+        // the worker, until its first apply says which they are.
+        self.published6 = match ipv6.outside {
+            Ipv6Outside::Nat => BTreeSet::new(),
+            Ipv6Outside::Direct => outside::published6()
+                .into_iter()
+                .filter(|(address, ..)| maps::v6::within(&ipv6.prefix, &address.octets()))
+                .collect(),
+        };
+        outside::keep6(&ipv6, DEVICE, &self.published6)?;
         self.configure6()?;
         let path = self.settings.pins.join(TAPS6);
         std::fs::create_dir_all(&path).map_err(|source| Error::File {
@@ -1276,7 +1299,23 @@ impl Network {
                 "the card has no IPv6 address of global scope, so the host sends to the outside from the gateway's address under the machines' prefix, which nothing outside answers: what the host sends over IPv6, and what its machines send, gets no answer. Give the card such an address, or have the host choose among the card's own addresses alone (net.ipv6.conf.CARD.use_oif_addrs_only=1); the worker does not change it"
             );
         }
+        // A worker that translates its machines' addresses answers for
+        // none: what one that did not left behind goes.
+        if self.ipv6.as_ref().map(|ipv6| ipv6.outside) == Some(Ipv6Outside::Nat)
+            && let Err(error) = self.answer_for_none()
+        {
+            warn!(error = %error, "the addresses an earlier run answered a link's neighbours for are not all let go");
+        }
         self.keep_ipv6();
+    }
+
+    /// Lets go every address the host answers a link's neighbours for in
+    /// the place of a machine.
+    fn answer_for_none(&mut self) -> Result<(), Error> {
+        for (index, address) in self.netlink.proxies6()? {
+            self.netlink.remove_proxy6(index, address)?;
+        }
+        Ok(())
     }
 
     /// Keeps on the host what carries IPv6 between it and the machines by
@@ -1303,11 +1342,16 @@ impl Network {
     /// The gateway's own address under the prefix on the worker's device,
     /// and no other: the one the host sends to a machine from, as the
     /// routes to the machines say, and never chooses to send elsewhere
-    /// from. And the route to every machine by that device, nothing larger
-    /// than the machines' devices take, where the prefix is the cluster's
-    /// alone. A route that is not as it is wanted (another largest packet
-    /// from an earlier run, its source lost with the address) is put in
-    /// its place again.
+    /// from. And the routes to the machines by that device, nothing larger
+    /// than the machines' devices take: one to them all where the prefix
+    /// is the cluster's alone, and one to each machine here where they
+    /// have their own addresses on the card's link, whose own route to the
+    /// link's other addresses is left as it is. A route that is not as it
+    /// is wanted (another largest packet from an earlier run, its source
+    /// lost with the address) is put in its place again.
+    ///
+    /// On the card's link the host answers for each machine here, and says
+    /// so unasked for one that has just come.
     fn bring_ipv6(&mut self, ipv6: &Ipv6) -> Result<(), Error> {
         let gateway = Ipv6Addr::from(maps::v6::global(
             &ipv6.prefix,
@@ -1326,35 +1370,160 @@ impl Network {
             mtu: Some(u32::from(self.settings.mtu)),
             source: Some(gateway),
         };
-        let wanted: BTreeSet<Route6> = match ipv6.outside {
-            Ipv6Outside::Nat => {
+        let here: Option<BTreeSet<Ipv6Addr>> = self.here6.as_ref().map(|here| {
+            here.iter()
+                .map(|machine| Ipv6Addr::from(maps::v6::global(&ipv6.prefix, machine.octets())))
+                .collect()
+        });
+        let wanted: BTreeSet<Route6> = match (ipv6.outside, &here) {
+            (Ipv6Outside::Nat, _) => {
                 let mut every = [0; 16];
                 every[..8].copy_from_slice(&ipv6.prefix);
                 BTreeSet::from([to(Ipv6Addr::from(every), 64)])
             }
-            Ipv6Outside::Direct => BTreeSet::new(),
+            (Ipv6Outside::Direct, Some(here)) => {
+                here.iter().map(|machine| to(*machine, 128)).collect()
+            }
+            // Which machines are here only an apply says.
+            (Ipv6Outside::Direct, None) => return Ok(()),
+        };
+        let same = |one: &Route6, other: &Route6| {
+            (one.destination, one.length) == (other.destination, other.length)
         };
         let routed: BTreeSet<Route6> = self.netlink.routes6(self.device)?.into_iter().collect();
+        let mut come = BTreeSet::new();
         for route in wanted.difference(&routed) {
             self.netlink.add_route6(self.device, route)?;
+            if !routed.iter().any(|routed| same(routed, route)) {
+                come.insert(route.destination);
+            }
         }
-        let stays = |route: &Route6| {
-            wanted.iter().any(|wanted| {
-                (wanted.destination, wanted.length) == (route.destination, route.length)
-            })
-        };
-        for route in routed.iter().filter(|route| !stays(route)) {
+        let gone = routed
+            .iter()
+            .filter(|routed| !wanted.iter().any(|wanted| same(wanted, routed)));
+        for route in gone {
             self.netlink
                 .remove_route6(self.device, route.destination, route.length)?;
+        }
+        match (ipv6.outside, here, self.card6) {
+            (Ipv6Outside::Direct, Some(here), Some(card)) => self.answer_for(card, &here, come),
+            _ => Ok(()),
+        }
+    }
+
+    /// Has the card answer its link's neighbours for each address of
+    /// `here`, the machines on this worker, and for no other; and says on
+    /// the link, unasked, that each address that has just `come` here, or
+    /// is newly answered for, is at the card now.
+    fn answer_for(
+        &mut self,
+        card: u32,
+        here: &BTreeSet<Ipv6Addr>,
+        mut come: BTreeSet<Ipv6Addr>,
+    ) -> Result<(), Error> {
+        let wanted: BTreeSet<(u32, Ipv6Addr)> =
+            here.iter().map(|address| (card, *address)).collect();
+        let answered: BTreeSet<(u32, Ipv6Addr)> = self.netlink.proxies6()?.into_iter().collect();
+        for (index, address) in answered.difference(&wanted) {
+            self.netlink.remove_proxy6(*index, *address)?;
+        }
+        for (index, address) in wanted.difference(&answered) {
+            self.netlink.add_proxy6(*index, *address)?;
+            come.insert(*address);
+        }
+        if come.is_empty() {
+            return Ok(());
+        }
+        let hardware: Option<maps::Hardware> = self
+            .netlink
+            .hardware(card)?
+            .and_then(|hardware| hardware.try_into().ok());
+        let Some(hardware) = hardware else {
+            warn!(card, addresses = ?come, "the card has no hardware address of six bytes to say the machines' addresses are at: a neighbour that knew one elsewhere sends there until it asks again");
+            return Ok(());
+        };
+        for address in come {
+            // Not said, a neighbour that knew the address at another
+            // worker's card sends there until it asks again, which it does
+            // of itself once it no longer trusts what it knows.
+            if let Err(error) = announce::send(card, &announce::advertisement(address, hardware)) {
+                warn!(%address, %error, "that a machine's address is at this worker's card now is not said on the card's link");
+            }
         }
         Ok(())
     }
 
+    /// Notes which of the cluster's machines are on this worker, as the
+    /// programs have them now ([`names::NETS`]), where the machines have
+    /// their own addresses on the card's link: a machine that has moved
+    /// away and whose state has not caught up is not among them.
+    fn note_machines_here(&mut self) -> Result<(), Error> {
+        if self.ipv6.as_ref().map(|ipv6| ipv6.outside) != Some(Ipv6Outside::Direct) {
+            return Ok(());
+        }
+        let nets: Vec<(Address, maps::Net)> =
+            table::<Address, maps::Net>(&mut self.ebpf, names::NETS)?
+                .iter()
+                .collect::<Result<_, _>>()
+                .map_err(|source| Error::Map {
+                    name: names::NETS,
+                    source,
+                })?;
+        self.here6 = Some(
+            nets.into_iter()
+                .filter(|(_, net)| net.kind == maps::place::HERE)
+                .map(|(address, _)| Ipv4Addr::from(address))
+                .collect(),
+        );
+        Ok(())
+    }
+
+    /// Lets the outside open flows over IPv6 to the ports of the machines
+    /// here that public ports point at, and to no other, where the
+    /// machines have their own addresses on the card's link: the host's
+    /// table is written again when they are others than it was written
+    /// with.
+    fn open_published6(&mut self, replies: &[ReplyRoute]) {
+        let Some(ipv6) = self
+            .ipv6
+            .clone()
+            .filter(|ipv6| ipv6.outside == Ipv6Outside::Direct)
+        else {
+            return;
+        };
+        let Some(here) = &self.here6 else {
+            return;
+        };
+        let published: BTreeSet<outside::Published6> = replies
+            .iter()
+            .filter(|reply| here.contains(&reply.address))
+            .map(|reply| {
+                (
+                    Ipv6Addr::from(maps::v6::global(&ipv6.prefix, reply.address.octets())),
+                    entries::protocol(reply.protocol),
+                    reply.port,
+                )
+            })
+            .collect();
+        if published == self.published6 {
+            return;
+        }
+        // What is wanted is kept whether or not it could be written: the
+        // look at the host finds a table that is not as wanted, and writes
+        // it again.
+        self.published6 = published;
+        if let Err(error) = outside::keep6(&ipv6, DEVICE, &self.published6) {
+            warn!(error = %error, "the machines' ports the outside may open flows to over IPv6 are not written: the next look at the host writes them again");
+        }
+    }
+
     /// Takes away from the host what an earlier run put there for IPv6: its
-    /// table, and the address and the routes of the worker's device. What
-    /// cannot be taken away is said and left.
+    /// table, the addresses it answered a link's neighbours for, and the
+    /// address and the routes of the worker's device. What cannot be taken
+    /// away is said and left.
     fn leave_ipv6(&mut self) {
         let left = outside::remove6().and_then(|()| {
+            self.answer_for_none()?;
             for route in self.netlink.routes6(self.device)? {
                 self.netlink
                     .remove_route6(self.device, route.destination, route.length)?;
@@ -1365,7 +1534,9 @@ impl Network {
             Ok(())
         });
         match left {
-            Ok(()) => info!("no IPv6: the host's table, address and routes for it are taken away"),
+            Ok(()) => info!(
+                "no IPv6: the host's table, address and routes for it are taken away, and it answers for no machine"
+            ),
             Err(error) => {
                 warn!(error = %error, "what an earlier run put on the host for IPv6 is not all taken away");
             }
@@ -1379,6 +1550,7 @@ impl Network {
         Some(Ipv6Written {
             ipv6: self.ipv6.clone()?,
             card: self.card6,
+            published: self.published6.clone(),
         })
     }
 
@@ -1390,7 +1562,7 @@ impl Network {
         let Some(ipv6) = self.ipv6.clone() else {
             return Ok(());
         };
-        outside::keep6(&ipv6, DEVICE)?;
+        outside::keep6(&ipv6, DEVICE, &self.published6)?;
         self.configure6()?;
         self.settle_ipv6_on_the_host();
         Ok(())
@@ -2184,6 +2356,7 @@ impl Network {
             .collect();
         self.forget_the_hosts_tracking(&routes.nets, &routes.held, &mut nets);
         bring(&mut self.ebpf, names::NETS, &nets, entries::replaces)?;
+        self.note_machines_here()?;
         let own: Vec<NetRoute> = routes
             .nets
             .iter()
@@ -2361,6 +2534,7 @@ impl Network {
             "addresses of the host services"
         );
         self.keep_ipv6();
+        self.open_published6(&routes.replies);
         let linked = started.elapsed();
         if self.settings.outside.is_some() {
             // The cluster's own nets alone: a net of a connected network never
@@ -2510,6 +2684,16 @@ impl Network {
         // Its entry waits for the state to catch up, which only an apply
         // brings: the next passes apply until none waits.
         self.again.store(true, std::sync::atomic::Ordering::SeqCst);
+        // The link's neighbours are answered by the worker it moved to from
+        // now on, and no longer by this one.
+        if scope == Scope::Cluster
+            && self
+                .here6
+                .as_mut()
+                .is_some_and(|here| here.remove(&address))
+        {
+            self.keep_ipv6();
+        }
         if let Scope::Evpn(_) = scope {
             self.connected_applied = None;
         }
@@ -3118,6 +3302,7 @@ impl Network {
         }
         if self.ipv6.is_some() {
             outside::remove6()?;
+            self.answer_for_none()?;
         }
         self.netlink.remove(self.tunnel)?;
         if let Some(fabric) = self.fabric {

@@ -297,39 +297,92 @@ fn elements(listed: &str) -> BTreeSet<Ipv4Addr> {
         .collect()
 }
 
-/// The worker's table for IPv6, whole. What the machines send out by the
-/// card leaves under the card's own address where the prefix is the
-/// cluster's alone (`nat`). Whatever the host would pass on to a machine,
-/// by the worker's `device`, passes only as an answer in a flow the host
-/// tracks, which a machine opened; the rest is counted and dropped. The
-/// chains are emptied and filled in one transaction, so that no packet
-/// meets them half written.
-pub(crate) fn table6(ipv6: &Ipv6, device: &str) -> String {
+/// A machine's port that a public port points at, as the worker's table
+/// for IPv6 lets new flows in to it: the machine's address under the
+/// prefix, the transport's number and the port.
+pub(crate) type Published6 = (Ipv6Addr, u8, u16);
+
+/// The worker's table for IPv6, whole. Whatever the host would pass on to
+/// a machine, by the worker's `device`, passes as an answer in a flow the
+/// host tracks, which a machine opened; the rest is counted and dropped.
+///
+/// Where the prefix is the cluster's alone (`nat`), what the machines send
+/// out by the card leaves under the card's own address, and nothing else
+/// is let in.
+///
+/// Where the machines have their own addresses on the card's link
+/// (`direct`), nothing is translated, and the outside opens flows to the
+/// machines' ports that public ports point at (`published`), and to no
+/// other. A flow that was open before the host tracked it (its machine
+/// moved here, the host started again) goes on: a TCP segment that opens
+/// nothing passes without a flow, as does the word that a packet was too
+/// big, which is no answer in a flow this host has not seen from its start.
+///
+/// The table has the same parts either way, so that one written for the
+/// other way is put right by this. All of it is one transaction: no packet
+/// meets it half written.
+pub(crate) fn table6(ipv6: &Ipv6, device: &str, published: &BTreeSet<Published6>) -> String {
     let mut prefix = [0; 16];
     prefix[..8].copy_from_slice(&ipv6.prefix);
     let prefix = Ipv6Addr::from(prefix);
+    let to_machines = format!("add rule {TABLE6} forward oifname \"{device}\"");
     let out = match (ipv6.outside, &ipv6.card) {
         (Ipv6Outside::Nat, Some(card)) => format!(
             "add rule {TABLE6} out iifname \"{device}\" oifname \"{card}\" ip6 saddr {prefix}/64 masquerade\n"
         ),
         (Ipv6Outside::Nat, None) | (Ipv6Outside::Direct, _) => String::new(),
     };
+    let (opened, elements) = match ipv6.outside {
+        Ipv6Outside::Nat => (String::new(), String::new()),
+        Ipv6Outside::Direct => (
+            format!(
+                "{to_machines} icmpv6 type packet-too-big accept\n\
+                 {to_machines} tcp flags & (syn | ack) != syn accept\n\
+                 {to_machines} ip6 daddr . meta l4proto . th dport @published accept\n"
+            ),
+            elements6(published),
+        ),
+    };
     format!(
         "table {TABLE6} {{\n\
+         \tset published {{ type ipv6_addr . inet_proto . inet_service; }}\n\
          \tchain out {{ type nat hook postrouting priority srcnat; policy accept; }}\n\
          \tchain forward {{ type filter hook forward priority filter; policy accept; }}\n\
          }}\n\
          flush chain {TABLE6} out\n\
          flush chain {TABLE6} forward\n\
+         flush set {TABLE6} published\n\
          {out}\
-         add rule {TABLE6} forward oifname \"{device}\" ct state established,related accept\n\
-         add rule {TABLE6} forward oifname \"{device}\" counter drop\n"
+         {to_machines} ct state established,related accept\n\
+         {opened}\
+         {to_machines} counter drop\n\
+         {elements}"
+    )
+}
+
+/// The line that fills the set of the machines' ports the outside may open
+/// flows to: none for no port.
+fn elements6(published: &BTreeSet<Published6>) -> String {
+    if published.is_empty() {
+        return String::new();
+    }
+    let elements: Vec<String> = published
+        .iter()
+        .map(|(address, protocol, port)| format!("{address} . {protocol} . {port}"))
+        .collect();
+    format!(
+        "add element {TABLE6} published {{ {} }}\n",
+        elements.join(", ")
     )
 }
 
 /// Writes the worker's table for IPv6.
-pub(crate) fn keep6(ipv6: &Ipv6, device: &str) -> Result<(), Error> {
-    nft(&table6(ipv6, device))
+pub(crate) fn keep6(
+    ipv6: &Ipv6,
+    device: &str,
+    published: &BTreeSet<Published6>,
+) -> Result<(), Error> {
+    nft(&table6(ipv6, device, published))
 }
 
 /// Takes the worker's table for IPv6 away, there or not.
@@ -337,34 +390,81 @@ pub(crate) fn remove6() -> Result<(), Error> {
     nft(&format!("table {TABLE6} {{}}\ndelete table {TABLE6}\n"))
 }
 
-/// Whether the host has the worker's table for IPv6 as it was last written:
-/// the rule that drops what nothing let in to the machines by `device`,
-/// the one before it that lets the answers in, and the one that translates
-/// what leaves by the card, where there is to be one. Something else on the
-/// host may have wiped them (a flush of every rule); then false is said.
-pub(crate) fn holds6(ipv6: &Ipv6, device: &str) -> Result<bool, Error> {
+/// What nft lists of the worker's table for IPv6: none where it is not
+/// there.
+fn listed6() -> Result<Option<String>, Error> {
     let listed = program()
         .args(["-n", "list", "table", "ip6", "virtax-net"])
         .output()
         .map_err(|error| Error::Nft(error.to_string()))?;
-    if !listed.status.success() {
+    Ok(listed
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&listed.stdout).into_owned()))
+}
+
+/// Whether the host has the worker's table for IPv6 as it was last written:
+/// the rule that drops what nothing let in to the machines by `device`,
+/// the one before it that lets the answers in, the one that translates
+/// what leaves by the card or the one that lets the outside open flows to
+/// the machines' ports, whichever there is to be, and those ports and no
+/// other. Something else on the host may have wiped them (a flush of every
+/// rule); then false is said.
+pub(crate) fn holds6(
+    ipv6: &Ipv6,
+    device: &str,
+    published: &BTreeSet<Published6>,
+) -> Result<bool, Error> {
+    let Some(text) = listed6()? else {
         return Ok(false);
-    }
-    let text = String::from_utf8_lossy(&listed.stdout);
+    };
     let to_machines = format!("oifname \"{device}\"");
     let rule = |ending: &str| {
         text.lines()
             .any(|line| line.contains(&to_machines) && line.trim_end().ends_with(ending))
     };
-    let translated = match (ipv6.outside, &ipv6.card) {
+    let way = match (ipv6.outside, &ipv6.card) {
         (Ipv6Outside::Nat, Some(card)) => {
             let by_card = format!("oifname \"{card}\"");
             text.lines()
                 .any(|line| line.contains(&by_card) && line.contains("masquerade"))
         }
-        (Ipv6Outside::Nat, None) | (Ipv6Outside::Direct, _) => true,
+        (Ipv6Outside::Nat, None) => true,
+        (Ipv6Outside::Direct, _) => rule("@published accept"),
     };
-    Ok(rule("accept") && rule("drop") && translated)
+    Ok(rule("accept") && rule("drop") && way && published6_of(&text) == *published)
+}
+
+/// The machines' ports the host's table for IPv6 lets the outside open
+/// flows to now: what a worker that starts keeps open until its first apply
+/// says which they are. None where the table is not there or cannot be
+/// read.
+pub(crate) fn published6() -> BTreeSet<Published6> {
+    listed6()
+        .ok()
+        .flatten()
+        .map(|text| published6_of(&text))
+        .unwrap_or_default()
+}
+
+/// The machines' ports nft lists in the set's elements, each as an address,
+/// a transport's number and a port.
+fn published6_of(listed: &str) -> BTreeSet<Published6> {
+    let Some((_, after)) = listed.split_once("elements = {") else {
+        return BTreeSet::new();
+    };
+    let inside = after.split_once('}').map_or(after, |(inside, _)| inside);
+    inside
+        .split(',')
+        .filter_map(|element| {
+            let mut parts = element.split(" . ").map(str::trim);
+            Some((
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+            ))
+        })
+        .collect()
 }
 
 pub(crate) fn nft(ruleset: &str) -> Result<(), Error> {

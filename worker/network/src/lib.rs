@@ -1,4 +1,5 @@
 pub mod advertise;
+mod announce;
 mod boundary;
 mod conntrack;
 mod edge;
@@ -75,5 +76,5 @@ pub fn ipv6_holds(written: &Ipv6Written) -> Result<bool, Error> {
         .card
         .as_ref()
         .and_then(|card| system::index(card.as_str()));
-    Ok(card == written.card && outside::holds6(&written.ipv6, DEVICE)?)
+    Ok(card == written.card && outside::holds6(&written.ipv6, DEVICE, &written.published)?)
 }
