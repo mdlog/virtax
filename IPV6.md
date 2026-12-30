@@ -11,6 +11,8 @@ It also gives machines one thing IPv4 does not have here. **A connection a machi
 
 Over IPv4 an open flow to the outside is translated on the worker where it began, and after a move it is sent on through that worker: when that worker goes, the flow goes with it. Over IPv6 in `direct` mode a machine's address is its own on every worker and nothing about an open flow lives in a worker that the next one cannot rebuild, so there is nothing to send on and nothing to lose.
 
+The trial, live, with the rest of what a machine gets, in two and a half minutes: [youtu.be/mNx1CaBcV4Y](https://youtu.be/mNx1CaBcV4Y).
+
 ## What a machine sees
 
 ```
@@ -113,7 +115,7 @@ Two labs of QEMU/KVM nodes on one desktop (Ryzen 9 5950X), nodes on kernel 7.0, 
 **A move, then the old worker's power cut** (`worker/try/ipv6-move-off`, lab 2 in `direct`, the lines its table ends with):
 
 ```
-off     IPv4, 30 trials: survived 0, died 30; silence at the move: median 161 ms, worst 1654 ms; the dead answered last 0.00 s from the cut (median)
+off     IPv4, 30 trials: survived 0, died 30; silence at the move: median 161 ms, worst 1654 ms; after the cut, among the survivors: median - ms, worst - ms; the dead answered last 0.00 s from the cut (median)
 off     IPv6, 30 trials: survived 30, died 0; silence at the move: median 166 ms, worst 1649 ms; after the cut, among the survivors: median 26 ms, worst 523 ms
 control IPv4, 5 trials: survived 5, died 0; silence at the move: median 119 ms, worst 125 ms; after the cut, among the survivors: median 22 ms, worst 25 ms
 control IPv6, 5 trials: survived 5, died 0; silence at the move: median 122 ms, worst 130 ms; after the cut, among the survivors: median 25 ms, worst 27 ms

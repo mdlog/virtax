@@ -3,7 +3,7 @@
 
 ## This fork: IPv6 for machines
 
-An entry to the virtax holiday hackathon by team MDlog, built during the hackathon on release `v0.1.27`. Everything under the line below is upstream's README, unchanged. The full account, with the tests, the measurements and the limits, is in **[IPV6.md](IPV6.md)**.
+An entry to the virtax holiday hackathon by team MDlog, built during the hackathon on release `v0.1.27`. Everything under the line below is upstream's README, unchanged. The full account, with the tests, the measurements and the limits, is in **[IPV6.md](IPV6.md)**. A video of it running, two and a half minutes: **[youtu.be/mNx1CaBcV4Y](https://youtu.be/mNx1CaBcV4Y)**.
 
 **What it does.** The roadmap in this README has the line "IPv6 for machines"; this branch is that line. Every machine gets an IPv6 address beside its IPv4 one on every worker, written from its IPv4 address so that the cluster keeps nothing new for it. Machines reach each other across workers and the outside over IPv6, behind the worker's address (`nat`) or under their own (`direct`), where a public port is also open at the machine's own address. The isolation the IPv4 datapath gives holds over IPv6, in three eBPF programs of its own and the worker's rules for the host. And one thing is new that IPv4 does not have here: in `direct`, a connection a machine opened to the outside survives a live move and then the loss of the worker it left. In 30 of 30 trials the IPv6 stream lost no line while the IPv4 stream of the same machine died with the worker.
 
