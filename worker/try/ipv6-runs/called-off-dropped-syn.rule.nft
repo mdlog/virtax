@@ -1,0 +1,7 @@
+table netdev lab2drop {
+	chain in {
+		type filter hook ingress device "enp0s17" priority -450; policy accept;
+		ip saddr 192.168.77.11 tcp dport 7403 tcp flags syn / syn,ack counter packets 0 bytes 0 comment "SYNs from n1 to port 7403"
+		ip saddr 192.168.77.11 tcp dport 7403 tcp flags syn / syn,ack numgen random mod 5 0 counter packets 0 bytes 0 drop comment "one in 5 of them dropped"
+	}
+}

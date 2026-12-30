@@ -1,0 +1,105 @@
+diff --git a/worker/bin/src/peers.rs b/worker/bin/src/peers.rs
+index 89466f2e3..993b41521 100644
+--- a/worker/bin/src/peers.rs
++++ b/worker/bin/src/peers.rs
+@@ -621,15 +621,27 @@ impl Workers for Peers {
+         request: Request<wire::PushedRequest>,
+     ) -> Result<Response<wire::PushedAnswer>, Status> {
+         let (followed, answered) = oneshot::channel();
+-        self.ask(Asked::Pushed {
+-            request: request.into_inner(),
+-            followed,
+-        })
+-        .await?;
++        let request = request.into_inner();
++        let let_go = request.left.is_some();
++        let (machine, volume, wanted) = (request.machine.clone(), request.volume.clone(), request.at);
++        let came = std::time::Instant::now();
++        if let_go {
++            tracing::info!(machine, volume, wanted, "diag: the hand-over of a disk let go reached this worker's server");
++        }
++        self.ask(Asked::Pushed { request, followed }).await?;
++        let taken_us = came.elapsed().as_micros();
+         let answer = answered
+             .await
+             .map_err(|_| Status::unavailable("this worker stopped before it followed the disk"))?
+-            .map_err(Status::failed_precondition)?;
++            .map_err(|why| {
++                if let_go {
++                    tracing::warn!(machine, volume, wanted, taken_us, took_us = came.elapsed().as_micros(), why, "diag: the hand-over of a disk let go is refused here");
++                }
++                Status::failed_precondition(why)
++            })?;
++        if let_go {
++            tracing::info!(machine, volume, wanted, taken_us, took_us = came.elapsed().as_micros(), "diag: the hand-over of a disk let go is answered here");
++        }
+         Ok(Response::new(answer))
+     }
+ }
+diff --git a/worker/bin/src/work/disks.rs b/worker/bin/src/work/disks.rs
+index 355706464..c1a1d87d5 100644
+--- a/worker/bin/src/work/disks.rs
++++ b/worker/bin/src/work/disks.rs
+@@ -379,11 +379,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+             return Ok(());
+         };
+         let at = self.parts.cluster.position();
++        tracing::info!(%id, %to, at, disks = released.len(), "diag: the other worker is asked to read the disks up to where they were let go");
+         let mut handing = tokio::task::JoinSet::new();
+         for released in released.iter().cloned() {
+             let mut peer = peer.clone();
+             let (id, to) = (id.clone(), to.clone());
+             handing.spawn(async move {
++                let asked = std::time::Instant::now();
+                 let answer = peer
+                     .pushed(wire::PushedRequest {
+                         machine: id.0.clone(),
+@@ -408,6 +410,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+                     })
+                     .await
+                     .map_err(|status| {
++                        tracing::warn!(%id, %to, volume = %released.volume, at, took_us = asked.elapsed().as_micros(), code = ?status.code(), why = status.message(), "diag: the other worker answered the hand-over of a disk with a refusal");
+                         anyhow!(
+                             "{to} did not read disk {} up to where it was let go: {}",
+                             released.volume,
+@@ -415,6 +418,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+                         )
+                     })?
+                     .into_inner();
++                tracing::info!(%id, %to, volume = %released.volume, at, took_us = asked.elapsed().as_micros(), followed = answer.followed, "diag: the other worker answered the hand-over of a disk");
+                 if answer.followed < released.end || answer.sequence != released.sequence {
+                     bail!(
+                         "{to} read disk {} up to {} (batch {}), and it was let go at {} (batch {})",
+@@ -583,17 +587,32 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+     ) -> anyhow::Result<wire::PushedAnswer> {
+         let volume = VolumeName::from(request.volume.as_str());
+         let since = tokio::time::Instant::now();
++        let let_go = request.left.is_some();
++        let here = self.parts.cluster.position();
++        if let_go || here < request.at {
++            tracing::info!(%volume, let_go, wanted = request.at, here, behind = request.at.saturating_sub(here), through = request.through, "diag: a call about a moving machine's disk is taken up here");
++        }
++        let mut said = 0u128;
+         while self.parts.cluster.position() < request.at {
+             if since.elapsed() > VIEW {
++                tracing::warn!(%volume, let_go, wanted = request.at, here = self.parts.cluster.position(), waited_ms = since.elapsed().as_millis(), "diag: this worker's view did not reach the position the call names: the call is refused");
+                 bail!(
+                     "this worker's view of the cluster did not reach position {} within {} s",
+                     request.at,
+                     VIEW.as_secs()
+                 );
+             }
++            let tenths = since.elapsed().as_millis() / 100;
++            if tenths > said {
++                said = tenths;
++                tracing::info!(%volume, let_go, wanted = request.at, here = self.parts.cluster.position(), waited_ms = since.elapsed().as_millis(), "diag: this worker's view is still behind the position the call names");
++            }
+             tokio::time::sleep(Duration::from_millis(2)).await;
+         }
+         let view_waited = since.elapsed();
++        if view_waited >= Duration::from_millis(20) {
++            tracing::info!(%volume, let_go, wanted = request.at, here = self.parts.cluster.position(), waited_ms = view_waited.as_millis(), "diag: this worker's view reached the position the call names");
++        }
+         let machine = MachineId::from(request.machine.as_str());
+         let mut tries = 0;
+         let mut learned;

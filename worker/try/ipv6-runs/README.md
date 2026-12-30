@@ -11,6 +11,10 @@ What the three scripts beside this directory (`ipv6-paths`, `ipv6-move-off`, `ip
 | `first.called-off.worker-0.journal.txt` | the two lines the source worker logged for those moves |
 | `called-off-control.release.tsv`, `called-off-control.this-build.tsv` | the control for those called-off moves: the same turn up to its move, 20 turns on the release as shipped (0 of 40 moves called off) and 22 on this build (2 of 42, both to worker-1), one row for each move |
 | `called-off-control.this-build.called-off.txt` | what both workers logged around the two moves called off in the control |
+| `called-off-logged.tsv`, `called-off-logged.patch` | the control's turn again, 60 turns on this build's code with log lines added on the disks' hand-over (the patch): 0 of 120 moves called off |
+| `called-off-dropped-syn.rule.nft` | the rule that dropped SYNs from worker-0's node to the workers' port (7403) at worker-1's node, here one in 5; run 2 let a connection lose its SYN once at most, run 3 dropped one in 2 |
+| `called-off-dropped-syn.this-build.1.txt`, `.2.txt`, `.3.txt` | three runs under that rule on this build's code with the log lines: for each move every SYN the leaving worker sent, against the moment the machine was held and the asking for the disks, whether it was answered or sent again, and how the move ended. n1 is worker-0's node (and the control node's), n2 worker-1's; "diag" lines are the patch's |
+| `called-off-dropped-syn.release.txt` | the same under the rule above on the release `v0.1.27` as shipped |
 | `paths.direct.out`, `paths.nat.out` | `ipv6-paths` in each mode |
 | `paths.direct.before-the-review-fixes.out` | the same script one commit range earlier (4fac5fbd7): the four claims that fail there are what the review found |
 | `advertisement-after-move.tsv` | a machine's counters of router advertisements and neighbour solicitations before and after each of two moves |

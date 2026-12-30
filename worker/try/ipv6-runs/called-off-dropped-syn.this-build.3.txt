@@ -1,0 +1,86 @@
+holds.py inject-diag-half (inject-diag-half): 6 moves; connections to port 7403 in the captures: opened by n1 67, by n2 15; with a SYN that was not answered or was sent again: by n1 39, by n2 0
+clocks against the desktop's when the run ended: n1 +40.3 ms, n2 -40.7 ms
+frames of the LAN dropped at the desktop's UDP sockets from 22:59:18.948 to 23:00:45.556: towards n1 21968, towards n2 1626
+ticks on n1: 2523; gaps over 100 ms: 0; the three largest: 52 ms at 22:59:53.557, 51 ms at 23:00:39.958, 51 ms at 23:00:38.045
+ticks on n2: 2499; gaps over 100 ms: 0; the three largest: 53 ms at 23:00:26.479, 52 ms at 22:59:47.168, 52 ms at 23:00:25.673
+
+== counts
+to worker-1         5 asked,   1 done, 4 called off, 0 neither
+back to worker-0    1 asked,   1 done, 0 called off, 0 neither
+
+== moves to worker-1 (giver n1, taker n2)
+inject-diag-half turn 1 forward: CALLED OFF after 4675 ms (conflict: the operation was called off: worker-1 did not take the machine's packets within the 999 ms the machine may still be held still); held 22:59:22.446; desktop load 24.0; SYNs the giver sent to port 7403: 13 (11 before the hold, 1 in the hold, before the asking, 1 after the hold); not answered or sent again: 8
+     22:59:20.346  port 37924, before the hold (-2100.4 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1009 ms later: answered; connection made +1009.5 ms after the first SYN
+     22:59:20.346  port 37952, before the hold (-2100.4 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1010 ms later: answered; connection made +1011.1 ms after the first SYN
+     22:59:20.346  port 37978, before the hold (-2100.3 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1009 ms later: answered; connection made +1009.3 ms after the first SYN
+     22:59:20.346  port 37966, before the hold (-2100.4 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1009 ms later: answered; connection made +1009.4 ms after the first SYN
+     22:59:20.346  port 37968, before the hold (-2100.4 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1010 ms later: answered; connection made +1011.0 ms after the first SYN
+     22:59:21.390  port 37988, before the hold (-1056.4 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1053 ms later: answered; connection made +1053.5 ms after the first SYN
+     22:59:22.447  port 48978, in the hold, before the asking (+0.7 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1020 ms later: answered; connection made +1020.5 ms after the first SYN
+     22:59:23.450  port 48990, after the hold (+1004.0 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1040 ms later: answered; connection made +1041.0 ms after the first SYN
+     the giver's line: 22:59:23.448 worker-0  WARN virtax_worker::work::switch: the move is called off: worker-1 did not take the machine's packets within the 999 ms the machine may still be held still id=mch_feef71a11c0c1e4171cf to=worker-1 held_ms=1001
+     the taker's 'reached this worker's server' for this machine: NO SUCH LINE
+     the LAN's frames dropped at the desktop from the asking to the call-off: towards n2 0, towards n1 0; largest gap between ticks in that time: n1 50 ms, n2 50 ms
+inject-diag-half turn 2 forward: CALLED OFF after 5746 ms (conflict: the operation was called off: worker-1 did not take the machine's packets within the 999 ms the machine may still be held still); held 22:59:42.158; desktop load 22.5; SYNs the giver sent to port 7403: 13 (11 before the hold, 1 in the hold, before the asking, 1 after the hold); not answered or sent again: 8
+     22:59:37.442  port 33750, before the hold (-4715.9 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1001 ms later: answered; connection made +1001.8 ms after the first SYN
+     22:59:40.023  port 33756, before the hold (-2134.5 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1044 ms later: answered; connection made +1044.8 ms after the first SYN
+     22:59:40.023  port 33758, before the hold (-2134.5 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1044 ms later: answered; connection made +1044.8 ms after the first SYN
+     22:59:40.023  port 33764, before the hold (-2134.5 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1044 ms later: answered; connection made +1044.7 ms after the first SYN
+     22:59:40.023  port 33762, before the hold (-2134.5 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1044 ms later: answered; connection made +1044.8 ms after the first SYN
+     22:59:40.023  port 33810, before the hold (-2134.3 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1044 ms later: answered; connection made +1044.5 ms after the first SYN
+     22:59:41.117  port 33816, before the hold (-1040.7 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1038 ms later: answered; connection made +1038.6 ms after the first SYN
+     22:59:42.158  port 33824, in the hold, before the asking (+0.6 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1022 ms later: answered; connection made +1022.0 ms after the first SYN
+     the giver's line: 22:59:43.159 worker-0  WARN virtax_worker::work::switch: the move is called off: worker-1 did not take the machine's packets within the 999 ms the machine may still be held still id=mch_29a0ea06a509fd462042 to=worker-1 held_ms=1001
+     the taker's 'reached this worker's server' for this machine: NO SUCH LINE
+     the LAN's frames dropped at the desktop from the asking to the call-off: towards n2 0, towards n1 0; largest gap between ticks in that time: n1 51 ms, n2 50 ms
+inject-diag-half turn 3 forward: CALLED OFF after 4000 ms (conflict: the operation was called off: worker-1 did not take the machine's packets within the 999 ms the machine may still be held still); held 23:00:00.210; desktop load 21.1; SYNs the giver sent to port 7403: 13 (11 before the hold, 1 in the hold, before the asking, 1 after the hold); not answered or sent again: 7
+     22:59:59.092  port 58324, before the hold (-1117.9 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1047 ms later: answered; connection made +1047.9 ms after the first SYN
+     22:59:59.092  port 58380, before the hold (-1117.7 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1047 ms later: answered; connection made +1047.6 ms after the first SYN
+     22:59:59.092  port 58342, before the hold (-1117.8 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1047 ms later: answered; connection made +1047.8 ms after the first SYN
+     22:59:59.092  port 58366, before the hold (-1117.8 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1047 ms later: answered; connection made +1047.5 ms after the first SYN
+     22:59:59.092  port 58354, before the hold (-1117.8 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1047 ms later: answered; connection made +1047.9 ms after the first SYN
+     22:59:59.092  port 58390, before the hold (-1117.6 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1047 ms later: answered; connection made +1047.4 ms after the first SYN
+     23:00:00.210  port 58412, in the hold, before the asking (+0.5 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1017 ms later: answered; connection made +1017.2 ms after the first SYN
+     the giver's line: 23:00:01.211 worker-0  WARN virtax_worker::work::switch: the move is called off: worker-1 did not take the machine's packets within the 999 ms the machine may still be held still id=mch_dc8aa598856a1fba7ff8 to=worker-1 held_ms=1001
+     the taker's 'reached this worker's server' for this machine: NO SUCH LINE
+     the LAN's frames dropped at the desktop from the asking to the call-off: towards n2 84, towards n1 0; largest gap between ticks in that time: n1 50 ms, n2 50 ms
+inject-diag-half turn 4 forward: done in 3800 ms; held 23:00:20.549, asked +3.7 ms later (diag line), answered +5.0 ms after the asking, held for 23 ms in all; desktop load 19.0; SYNs the giver sent to port 7403: 15 (11 before the hold, 1 in the hold, before the asking, 1 the hand-over's, 1 in the hold, after the switch is agreed, 1 after the hold); not answered or sent again: 9
+     23:00:16.802  port 43624, before the hold (-3746.4 ms against held, -3750.1 ms against asked): sent: came to n2's card and was not answered (dropped after the card); sent again +1000 ms later: answered; connection made +1001.0 ms after the first SYN
+     23:00:19.486  port 43652, before the hold (-1062.5 ms against held, -1066.2 ms against asked): sent: came to n2's card and was not answered (dropped after the card); sent again +1005 ms later: answered; connection made +1005.4 ms after the first SYN
+     23:00:19.486  port 43626, before the hold (-1062.6 ms against held, -1066.3 ms against asked): sent: came to n2's card and was not answered (dropped after the card); sent again +1005 ms later: answered; connection made +1005.3 ms after the first SYN
+     23:00:19.486  port 43666, before the hold (-1062.5 ms against held, -1066.2 ms against asked): sent: came to n2's card and was not answered (dropped after the card); sent again +1005 ms later: answered; connection made +1005.2 ms after the first SYN
+     23:00:19.486  port 43650, before the hold (-1062.6 ms against held, -1066.3 ms against asked): sent: came to n2's card and was not answered (dropped after the card); sent again +1005 ms later: answered; connection made +1005.4 ms after the first SYN
+     23:00:19.486  port 43684, before the hold (-1062.5 ms against held, -1066.2 ms against asked): sent: came to n2's card and was not answered (dropped after the card); sent again +1005 ms later: answered; connection made +1005.1 ms after the first SYN
+     23:00:19.486  port 43680, before the hold (-1062.5 ms against held, -1066.2 ms against asked): sent: came to n2's card and was not answered (dropped after the card); sent again +1005 ms later: answered; connection made +1005.2 ms after the first SYN
+     23:00:19.486  port 43710, before the hold (-1062.4 ms against held, -1066.1 ms against asked): sent: came to n2's card and was not answered (dropped after the card); sent again +1005 ms later: answered; connection made +1005.3 ms after the first SYN
+     23:00:20.574  port 43764, after the hold (+25.1 ms against held, +21.4 ms against asked): sent: came to n2's card and was not answered (dropped after the card); sent again +1005 ms later: answered; connection made +1005.5 ms after the first SYN
+inject-diag-half turn 5 forward: CALLED OFF after 4657 ms (conflict: the operation was called off: worker-1 did not take the machine's packets within the 999 ms the machine may still be held still); held 23:00:46.649; desktop load 18.9; SYNs the giver sent to port 7403: 13 (11 before the hold, 1 in the hold, before the asking, 1 after the hold); not answered or sent again: 7
+     23:00:43.026  port 59662, before the hold (-3623.3 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1017 ms later: answered; connection made +1017.5 ms after the first SYN
+     23:00:45.582  port 59674, before the hold (-1066.7 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1021 ms later: answered; connection made +1021.1 ms after the first SYN
+     23:00:45.582  port 59698, before the hold (-1066.7 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1021 ms later: answered; connection made +1021.1 ms after the first SYN
+     23:00:45.582  port 59742, before the hold (-1066.6 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1020 ms later: answered; connection made +1020.9 ms after the first SYN
+     23:00:45.582  port 59708, before the hold (-1066.7 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1020 ms later: answered; connection made +1021.0 ms after the first SYN
+     23:00:45.582  port 59724, before the hold (-1066.7 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1020 ms later: answered; connection made +1021.0 ms after the first SYN
+     23:00:46.650  port 59768, in the hold, before the asking (+0.6 ms against held): sent: came to n2's card and was not answered (dropped after the card); sent again +1042 ms later: answered; connection made +1042.4 ms after the first SYN
+     the giver's line: 23:00:47.650 worker-0  WARN virtax_worker::work::switch: the move is called off: worker-1 did not take the machine's packets within the 999 ms the machine may still be held still id=mch_8ac9653774e376e19f4a to=worker-1 held_ms=1000
+     the taker's 'reached this worker's server' for this machine: NO SUCH LINE
+     the LAN's frames dropped at the desktop from the asking to the call-off: towards n2 0, towards n1 0; largest gap between ticks in that time: n1 50 ms, n2 50 ms
+
+== moves back to worker-0 (giver n2, taker n1)
+inject-diag-half turn 4 back: done in 3632 ms; held 23:00:29.217, asked +3.7 ms later (diag line), answered +4.2 ms after the asking, held for 32 ms in all; desktop load 19.0; SYNs the giver sent to port 7403: 15 (11 before the hold, 1 in the hold, before the asking, 1 the hand-over's, 1 in the hold, after the switch is agreed, 1 after the hold); not answered or sent again: 0
+
+== what a SYN that was not answered at once did, by where in the move it fell (moves to worker-1)
+before the hold:                     in  5 move(s): 4 called off, 1 done, 0 neither; with no such SYN elsewhere in the move: 0 move(s): 0 called off, 0 done, 0 neither; reasons: conflict: the operation was called off: worker-1 did not take the machine's packets within the 999 ms the mach
+in the hold, before the asking:      in  4 move(s): 4 called off, 0 done, 0 neither; with no such SYN elsewhere in the move: 0 move(s): 0 called off, 0 done, 0 neither; reasons: conflict: the operation was called off: worker-1 did not take the machine's packets within the 999 ms the mach
+the hand-over's:                     in  0 move(s): 0 called off, 0 done, 0 neither; with no such SYN elsewhere in the move: 0 move(s): 0 called off, 0 done, 0 neither
+in the hold, after the hand-over's and before the switch is agreed: in  0 move(s): 0 called off, 0 done, 0 neither; with no such SYN elsewhere in the move: 0 move(s): 0 called off, 0 done, 0 neither
+in the hold, after the switch is agreed: in  0 move(s): 0 called off, 0 done, 0 neither; with no such SYN elsewhere in the move: 0 move(s): 0 called off, 0 done, 0 neither
+in the hold, after the hand-over's:  in  0 move(s): 0 called off, 0 done, 0 neither; with no such SYN elsewhere in the move: 0 move(s): 0 called off, 0 done, 0 neither
+after the hold:                      in  2 move(s): 1 called off, 1 done, 0 neither; with no such SYN elsewhere in the move: 0 move(s): 0 called off, 0 done, 0 neither; reasons: conflict: the operation was called off: worker-1 did not take the machine's packets within the 999 ms the mach
+SYNs of the giver by where they fell, all moves to worker-1 (sent / not answered at once): before the hold 55 / 33; in the hold, before the asking 5 / 4; the hand-over's 1 / 0; in the hold, after the switch is agreed 1 / 0; after the hold 5 / 2
+no such SYN in the move:                 0 move(s): 0 called off, 0 done
+moves done although a SYN was not answered at once: 1; median 3800 ms (least 3800, most 3800)
+
+== the holds and the LAN's drops (from 'held' to the hand-over's answer, or to the call-off)
+moves to worker-1: 5 holds while the drops were counted (held to the answer: median 1001.5 ms, most 1002.0 ms); the desktop dropped frames towards the taker (port 27712) within 50 ms of 1 of them (84 frames); SYNs the giver sent from 'held' to the answer in those 1 holds: 2
+moves back to worker-0: 1 holds while the drops were counted (held to the answer: median 7.9 ms, most 7.9 ms); the desktop dropped frames towards the taker (port 27711) within 50 ms of 1 of them (126 frames); SYNs the giver sent from 'held' to the answer in those 1 holds: 2
