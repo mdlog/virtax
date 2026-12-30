@@ -152,6 +152,10 @@ pub(crate) const RESERVED: &str = "common.reserved";
 /// The key a release's control node must know before a control node's own part is given `api_listen`.
 pub(crate) const OWN_API_LISTEN: &str = "own.api_listen";
 
+/// The key a release's worker must know before a worker's arguments give its machines an IPv6 prefix: a worker
+/// reads its arguments as strictly as its configuration.
+pub(crate) const IPV6_PREFIX: &str = "worker.ipv6_prefix";
+
 /// A key of the cluster file that a node of an older release refuses: how the
 /// manifest's `knows` names it, what the cluster file sets, and the key as a
 /// person leaves it out.
@@ -229,6 +233,13 @@ pub(crate) fn strict_keys(spec: &ClusterSpec) -> Vec<Strict> {
             knows: OWN_API_LISTEN,
             sets: "a control node sets api_listen",
             key: "api_listen",
+        });
+    }
+    if spec.worker.iter().any(|node| node.ipv6_prefix.is_some()) {
+        keys.push(Strict {
+            knows: IPV6_PREFIX,
+            sets: "a worker sets ipv6_prefix",
+            key: "ipv6_prefix",
         });
     }
     keys
@@ -3748,6 +3759,11 @@ fn print_dry_run(spec: &ClusterSpec, state: &ClusterState, rendered: &RenderedCl
     if !(rendered.workers.is_empty() && rendered.ingress.is_empty()) {
         println!(
             "  forwarding: turned on where it is off on each worker's and ingress node's host (net.ipv4.ip_forward = 1, kept by /etc/sysctl.d/60-virtax-forward.conf); a host that forwards already is left as it is"
+        );
+    }
+    if spec.worker.iter().any(|node| node.ipv6_prefix.is_some()) {
+        println!(
+            "  IPv6 forwarding: turned on where it is off on each worker's host (net.ipv6.conf.all.forwarding = 1, kept by the same file), a card by which the kernel took a default route from a router's advertisement first set to go on taking them (accept_ra = 2); a host that forwards IPv6 already is left as it is"
         );
     }
 }

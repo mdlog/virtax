@@ -2338,6 +2338,18 @@ fi
 # Where the host's forwarding is read and kept: the host's own root unless a test gives another.
 forward_root=${VIRTAX_FORWARD_ROOT:-}
 
+# Keeps the settings LINE... across a restart, in virtax's own file for the host's forwarding in /etc/sysctl.d: each
+# is put after what the file holds unless it is there already, in the order given, and what the file holds stays, so
+# that the IPv4 setting and the IPv6 ones stand in it together whichever was written first.
+keep_forwarding() {
+    local file="$forward_root/etc/sysctl.d/60-virtax-forward.conf" text="" line
+    [ ! -s "$file" ] || text=$(cat "$file")$'\n'
+    for line in "$@"; do
+        grep -qxF -- "$line" <<<"$text" || text+="$line"$'\n'
+    done
+    put_text "$file" 0644 "$text"
+}
+
 # A worker's host and an ingress node's host forward packets between their cards: no machine reaches the outside
 # through them, and nothing from the outside reaches a machine, while it is off. A host that forwards already is left
 # as it is; one that does not is made to now and, by a file of virtax's own in /etc/sysctl.d, after every restart, in
@@ -2349,9 +2361,59 @@ ensure_forwarding() {
         say "this host forwards packets already: left as it is"
         return 0
     fi
-    put_text "$file" 0644 $'net.ipv4.ip_forward = 1\n'
+    keep_forwarding 'net.ipv4.ip_forward = 1'
     printf '1\n' >"$proc"
     say "this host did not forward packets: forwarding turned on (net.ipv4.ip_forward = 1), and kept across a restart by ${file#"$forward_root"}"
+}
+
+# The host of a worker whose machines have IPv6 (the worker's arguments in /etc/virtax/worker.env give them a prefix)
+# forwards IPv6 between its cards as it forwards IPv4: no machine reaches the outside over IPv6 while it is off. A
+# host that forwards IPv6 already is left as it is; one that does not is made to now and, by the same file in
+# /etc/sysctl.d, after every restart; the host of a worker with no prefix is not touched.
+#
+# A kernel that forwards IPv6 takes a router's advertisement only on a card set to take them all the same (accept_ra
+# = 2), and at the moment forwarding is turned on it drops every default route it took from one on another card: the
+# host would lose its own way to the outside over IPv6. So each card by which such a route goes, and on which the
+# kernel takes advertisements (accept_ra = 1), is first set to go on taking them, now and in the file, before
+# forwarding in both. The card's line names it by its path, since a card's name may hold a dot.
+#
+# A default route that a program of the host's took from an advertisement is not the kernel's to drop: such a program
+# (systemd-networkd, NetworkManager) turns the kernel's own taking off on the card (accept_ra = 0) and sets the route
+# itself. Nothing of that card is touched, and no network manager is reloaded: whether the program goes on taking
+# advertisements on a host that forwards is its own setting, which is said and left as it is.
+ensure_ipv6_forwarding() {
+    local proc="$forward_root/proc/sys/net/ipv6/conf" file="$forward_root/etc/sysctl.d/60-virtax-forward.conf"
+    local card kept=() others=() lines=()
+    grep -qE -- '^VIRTAX_WORKER_ARGS="(.* )?--ipv6-prefix ' "$forward_root/etc/virtax/worker.env" 2>/dev/null || return 0
+    if [ ! -e "$proc/all/forwarding" ]; then
+        say "this host's kernel has no IPv6 (no ${proc#"$forward_root"}): nothing is turned on, and the worker's machines have no IPv6 on it"
+        return 0
+    fi
+    if [ "$(cat "$proc/all/forwarding")" = 1 ]; then
+        say "this host forwards IPv6 packets already: left as it is"
+        return 0
+    fi
+    # One route a line, its next hops with it: a route by several routers names its cards after its first line.
+    for card in $(ip -6 -o route show default 2>/dev/null |
+        awk '/ proto ra / {for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}' | sort -u); do
+        case "$(cat "$proc/$card/accept_ra" 2>/dev/null)" in
+        1)
+            printf '2\n' >"$proc/$card/accept_ra"
+            lines+=("net/ipv6/conf/$card/accept_ra = 2")
+            kept+=("$card")
+            ;;
+        0) others+=("$card") ;;
+        esac
+    done
+    keep_forwarding "${lines[@]}" 'net.ipv6.conf.all.forwarding = 1'
+    printf '1\n' >"$proc/all/forwarding"
+    say "this host did not forward IPv6 packets: forwarding turned on (net.ipv6.conf.all.forwarding = 1), and kept across a restart by ${file#"$forward_root"}"
+    if [ ${#kept[@]} -gt 0 ]; then
+        say "the kernel took this host's default route over IPv6 by ${kept[*]} from a router's advertisement, and a kernel that forwards takes none unless the card is set to: set there to go on taking them (accept_ra = 2) before forwarding was turned on, and kept by the same file"
+    fi
+    if [ ${#others[@]} -gt 0 ]; then
+        say "a default route over IPv6 by ${others[*]} is from a router's advertisement that a program of the host's took, not the kernel (accept_ra = 0 there): nothing of the card is changed, and whether that program goes on taking them on a host that forwards is its own setting (for systemd-networkd, IPv6AcceptRA=)"
+    fi
 }
 
 mkdir -p /etc/virtax /var/lib/virtax /usr/share/virtax
@@ -2376,6 +2438,7 @@ if [ "$role" = "worker" ]; then
     fi
     ensure_bpffs
     ensure_forwarding
+    ensure_ipv6_forwarding
     install_guest_bundle
     if [ -s /etc/virtax/endpoint.env ]; then
         ensure_endpoint
