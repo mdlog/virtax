@@ -431,6 +431,7 @@ fn open_network(pins: &std::path::Path) -> Arc<Mutex<virtax_network::Network>> {
         single_node: None,
         owners: None,
         single_node_ingress: false,
+        ipv6: None,
     })
     .expect("the network opens");
     Arc::new(Mutex::new(network))

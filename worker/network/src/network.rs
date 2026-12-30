@@ -22,8 +22,9 @@ use crate::here::{self, Nodes, Watch};
 use crate::netlink::{AddressChanges, Change, Kind, Netlink};
 use crate::system;
 use crate::{
-    CardName, ConnectedRoute, Connections, Edge, Endpoint, Error, HostKind, NetRoute, OutsideFlow,
-    Place, Position, PublicFlow, ReplyRoute, Routes, Scope, Settings, TapName, Vni,
+    CardName, ConnectedRoute, Connections, Edge, Endpoint, Error, HostKind, Ipv6, Ipv6Outside,
+    NetRoute, OutsideFlow, Place, Position, PublicFlow, ReplyRoute, Routes, Scope, Settings,
+    TapName, Vni,
 };
 use crate::{boundary, naming, outside};
 
@@ -31,7 +32,7 @@ pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
 pub const FABRIC_TUNNEL: &str = "virtax-net-fab";
 
-const MAPS: [&str; 40] = [
+const MAPS: [&str; 41] = [
     names::NAMES_DEVICES,
     names::NAMES_SCOPES,
     names::NETS,
@@ -72,6 +73,7 @@ const MAPS: [&str; 40] = [
     names::ANSWERED_FROM,
     names::FROM_WORKER,
     names::SEGMENTS,
+    names::CONFIG6,
 ];
 /// Every map of the worker's programs that keeps a machine's connections,
 /// by the machine's address in its key: a machine that goes leaves no
@@ -93,6 +95,9 @@ const EDGE_CONNECTIONS: [&str; 1] = [names::ENTERED];
 const SINGLE_NODE_MAPS: [&str; 2] = [names::SINGLE_NODE_CONFIG, names::SINGLE_NODE_PORTS];
 const GONE: [&str; 2] = ["VIRTAX_REPLIES", "VIRTAX_BACK"];
 pub(crate) const TAPS: &str = "taps";
+/// Where the links of the program that carries IPv6 at the taps are pinned,
+/// each by its tap's name: there only while this worker carries IPv6.
+pub(crate) const TAPS6: &str = "taps6";
 /// Where the links of the devices for names are pinned, each by its device's
 /// name.
 pub(crate) const NAMES: &str = "names";
@@ -110,22 +115,35 @@ pub(crate) enum Program {
     BackOut,
     ToTheIngress,
     FromTheIngress,
+    AtTheMachineV6,
+    FromOtherHostsV6,
+    FromThisHostV6,
 }
 
 impl Program {
     const WORKER: [Self; 3] = [Self::AtTheMachine, Self::FromOtherHosts, Self::FromThisHost];
+    /// The programs that carry IPv6, each before the one of the same hook
+    /// that carries IPv4: loaded only by a worker given a prefix, which
+    /// carries IPv4 alone when the kernel refuses one of them.
+    const V6: [Self; 3] = [
+        Self::AtTheMachineV6,
+        Self::FromOtherHostsV6,
+        Self::FromThisHostV6,
+    ];
     const EDGE: [Self; 2] = [Self::AtTheEdge, Self::BackOut];
     const CONNECTED: [Self; 3] = [
         Self::AtTheConnectedMachine,
         Self::FromTheFabric,
         Self::FromTheNames,
     ];
-    const PINNED: [Self; 5] = [
+    const PINNED: [Self; 7] = [
         Self::FromTheFabric,
         Self::FromOtherHosts,
         Self::FromThisHost,
         Self::AtTheEdge,
         Self::BackOut,
+        Self::FromOtherHostsV6,
+        Self::FromThisHostV6,
     ];
 
     /// The program at the tap of a net of `scope`.
@@ -148,8 +166,19 @@ impl Program {
             Self::BackOut => "back_out",
             Self::ToTheIngress => "to_the_ingress",
             Self::FromTheIngress => "from_the_ingress",
+            Self::AtTheMachineV6 => "at_the_machine_v6",
+            Self::FromOtherHostsV6 => "from_other_hosts_v6",
+            Self::FromThisHostV6 => "from_this_host_v6",
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the programs for IPv6 are refused to the networks this
+    /// thread opens, as a kernel that cannot take them refuses them: for
+    /// tests of a worker that then carries IPv4 alone.
+    pub(crate) static IPV6_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What a carry for a machine on its way added here: what undoing it
@@ -204,6 +233,9 @@ pub struct Network {
     /// Whether the kernel took the programs for nets of connected networks:
     /// without them this worker carries the cluster's own nets alone.
     connected: bool,
+    /// IPv6 for the machines as this worker carries it: none when it was
+    /// given no prefix, and none when the kernel refused a program for it.
+    ipv6: Option<Ipv6>,
     /// The tunnel device to the fabric, when this host is an endpoint of one
     /// and the programs for it were taken.
     fabric: Option<u32>,
@@ -460,6 +492,14 @@ impl Network {
                 addresses: settings.addresses,
             });
         }
+        if let Some(Ipv6 {
+            outside: Ipv6Outside::Direct,
+            card: None,
+            ..
+        }) = &settings.ipv6
+        {
+            return Err(Error::NoCardForDirect);
+        }
         let held = hold_the_pins(&settings.pins)?;
         // A record of the machines' own openings not pinned yet is made by
         // this load: a build before kept none, and what it noted is taken
@@ -523,6 +563,27 @@ impl Network {
                 false
             }
         };
+        let ipv6 = settings.ipv6.clone().filter(|_| {
+            let loaded = Program::V6.iter().try_for_each(|program| {
+                #[cfg(test)]
+                if IPV6_REFUSED.get() {
+                    return Err(Error::NoProgram(program.name()));
+                }
+                classifier(&mut ebpf, *program)?
+                    .load()
+                    .map_err(|source| Error::Program {
+                        name: program.name(),
+                        source,
+                    })
+            });
+            match loaded {
+                Ok(()) => true,
+                Err(error) => {
+                    warn!(error = %error, "the kernel refused a program for IPv6: this worker's machines have IPv4 alone");
+                    false
+                }
+            }
+        });
         let changes = AddressChanges::subscribe()?;
         let here = netlink.every_address()?;
         let nodes = Arc::new(Mutex::new(Nodes::open(&settings.pins, &here)?));
@@ -545,6 +606,7 @@ impl Network {
             tunnel,
             device,
             connected,
+            ipv6,
             fabric: None,
             fabric_links: Vec::new(),
             links_unwritten: false,
@@ -579,6 +641,24 @@ impl Network {
             refuse_updates: false,
         };
         network.configure()?;
+        network.configure6()?;
+        match &network.ipv6 {
+            Some(_) => {
+                let path = network.settings.pins.join(TAPS6);
+                std::fs::create_dir_all(&path).map_err(|source| Error::File {
+                    action: "making",
+                    path,
+                    source,
+                })?;
+            }
+            // The map they read is all zero by now: whatever stays attached
+            // passes every frame on, and IPv4 is as it was.
+            None => {
+                if let Err(error) = take_ipv6_away(&network.settings.pins) {
+                    warn!(error = %error, "a program for IPv6 that an earlier run attached stays attached, and passes every frame on");
+                }
+            }
+        }
         attach(
             &mut network.ebpf,
             Program::FromOtherHosts,
@@ -673,6 +753,7 @@ impl Network {
                         program = program.name(),
                         "the tap of a machine that ran on runs this worker's program"
                     );
+                    self.take_the_tap6(name, index, tap.scope);
                 }
                 Err(error) => {
                     error!(tap = name, index, error = %error, "the tap's link cannot take this worker's program: it keeps the program it had");
@@ -680,6 +761,55 @@ impl Network {
             }
         }
         self.share_taps();
+    }
+
+    /// Puts this build's program for IPv6 on the tap of a machine that ran
+    /// on through the worker's restart, before the tap's own: in its pinned
+    /// link, in place, where an earlier run attached one, and attached anew
+    /// where none did, the worker having been given its prefix since. A tap
+    /// that cannot take it keeps what it had, said as an error: its machine
+    /// has IPv4 as before, and IPv6 as before or not at all.
+    fn take_the_tap6(&mut self, name: &str, index: u32, scope: Scope) {
+        if self.ipv6.is_none() || scope != Scope::Cluster {
+            return;
+        }
+        let pin = self.settings.pins.join(TAPS6).join(name);
+        let hook = Hook::new(index, TcAttachType::Ingress, Order::First);
+        let taken = match pin.exists() {
+            true => self.update(Program::AtTheMachineV6, hook, &pin),
+            false => attach(&mut self.ebpf, Program::AtTheMachineV6, hook, &pin),
+        };
+        match taken {
+            Ok(()) => info!(
+                tap = name,
+                index,
+                program = Program::AtTheMachineV6.name(),
+                "the tap of a machine that ran on runs this worker's program for IPv6"
+            ),
+            Err(error) => {
+                error!(tap = name, index, error = %error, "the tap's link for IPv6 cannot take this worker's program: it keeps what it had");
+            }
+        }
+    }
+
+    /// Puts the program that carries IPv6 before the tap's own, on a worker
+    /// that carries IPv6, for a net of the cluster's own. A tap that now
+    /// carries a net of a connected network, which has no IPv6, has the one
+    /// it had taken away.
+    fn attach6(&mut self, name: &str, index: u32, scope: Scope) -> Result<(), Error> {
+        if self.ipv6.is_none() {
+            return Ok(());
+        }
+        let pin = self.settings.pins.join(TAPS6).join(name);
+        match scope {
+            Scope::Cluster => attach(
+                &mut self.ebpf,
+                Program::AtTheMachineV6,
+                Hook::new(index, TcAttachType::Ingress, Order::First),
+                &pin,
+            ),
+            Scope::Evpn(_) => system::detach(&pin),
+        }
     }
 
     /// Puts `program` in the link pinned at `pin`, in place: the link is
@@ -1043,6 +1173,55 @@ impl Network {
         Ok(())
     }
 
+    /// The card IPv6 leaves by, as the kernel numbers it now: none where no
+    /// card is named, or the one named is not there.
+    fn card6(&self) -> Option<u32> {
+        let card = self.ipv6.as_ref()?.card.as_ref()?;
+        system::index(card.as_str())
+    }
+
+    /// Writes what the programs that carry IPv6 read ([`names::CONFIG6`]),
+    /// before any of them is attached: the prefix, the card, and the answer
+    /// to a machine that asks for a router, which is the same bytes for
+    /// every machine. A worker that carries no IPv6 writes it all zero,
+    /// under which a program an earlier run attached passes every frame on.
+    fn configure6(&mut self) -> Result<(), Error> {
+        let config = match &self.ipv6 {
+            Some(ipv6) => {
+                let card = self.card6();
+                if let (Some(named), None) = (&ipv6.card, card) {
+                    warn!(card = %named, "the card for IPv6 is not there: nothing a machine sends over IPv6 leaves this worker until it is");
+                }
+                maps::Config6 {
+                    prefix: ipv6.prefix,
+                    outside: card.unwrap_or(0),
+                    flags: maps::flags6::ON,
+                    advertisement: maps::v6::router_advertisement(
+                        &ipv6.prefix,
+                        self.settings.gateway.octets(),
+                        self.settings.mtu,
+                    ),
+                }
+            }
+            None => maps::Config6 {
+                prefix: [0; 8],
+                outside: 0,
+                flags: 0,
+                advertisement: [0; maps::v6::ROUTER_ADVERTISEMENT],
+            },
+        };
+        let failed = |source| Error::Map {
+            name: names::CONFIG6,
+            source,
+        };
+        let map = self
+            .ebpf
+            .map_mut(names::CONFIG6)
+            .ok_or(Error::NoMap(names::CONFIG6))?;
+        let mut array: Array<&mut MapData, maps::Config6> = Array::try_from(map).map_err(failed)?;
+        array.set(0, &config, 0).map_err(failed)
+    }
+
     /// Keeps the worker's view of the public ports where the programs read
     /// it ([`names::POINTED`]): they keep a flow's answers only under a port
     /// that points at the flow's machine and port there, so that what an
@@ -1261,6 +1440,7 @@ impl Network {
             Hook::new(index, TcAttachType::Ingress, Order::Last),
             &pin,
         )?;
+        self.attach6(name.as_str(), index, scope)?;
         self.enter_tap(index, scope, address)?;
         self.tapped.insert(
             name.clone(),
@@ -1566,6 +1746,7 @@ impl Network {
             self.netlink.remove(index)?;
         }
         unpin(&self.settings.pins.join(TAPS).join(name.as_str()))?;
+        unpin(&self.settings.pins.join(TAPS6).join(name.as_str()))?;
         info!(tap = %name, "the tap is gone");
         Ok(())
     }
@@ -2617,6 +2798,13 @@ impl Network {
                 _ => unpin(&entry.path())?,
             }
         }
+        // The taps are gone, and their links with them: what is left of the
+        // pins for IPv6 is files.
+        let taps6 = self.settings.pins.join(TAPS6);
+        for pin in pinned_in(&taps6)? {
+            unpin(&pin)?;
+        }
+        remove_directory(&taps6)?;
         if let Some(outside) = &self.settings.outside {
             outside::remove(outside)?;
         }
@@ -3212,15 +3400,42 @@ fn detach_the_edge(pins: &Path) -> Result<(), Error> {
     for pin in pinned_in(&directory)? {
         system::detach(&pin)?;
     }
-    match std::fs::remove_dir(&directory) {
+    remove_directory(&directory)
+}
+
+/// Removes `directory`, empty by now; one that is not there is as removed.
+fn remove_directory(directory: &Path) -> Result<(), Error> {
+    match std::fs::remove_dir(directory) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(Error::File {
             action: "removing",
-            path: directory,
+            path: directory.to_owned(),
             source,
         }),
     }
+}
+
+/// Detaches every program for IPv6 that an earlier run attached, at the
+/// taps and at the worker's own devices: a worker that carries no IPv6, its
+/// prefix taken away or its kernel refusing a program, leaves none behind.
+fn take_ipv6_away(pins: &Path) -> Result<(), Error> {
+    let directory = pins.join(TAPS6);
+    let pinned = pinned_in(&directory)?;
+    for pin in &pinned {
+        system::detach(pin)?;
+    }
+    remove_directory(&directory)?;
+    for program in [Program::FromOtherHostsV6, Program::FromThisHostV6] {
+        system::detach(&pins.join(program.name()))?;
+    }
+    if !pinned.is_empty() {
+        info!(
+            taps = pinned.len(),
+            "no IPv6: the programs for it are detached from the taps of the machines that ran on"
+        );
+    }
+    Ok(())
 }
 
 fn take_the_edge_away(pins: &Path) -> Result<(), Error> {

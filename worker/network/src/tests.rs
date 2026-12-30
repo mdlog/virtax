@@ -4,6 +4,7 @@ mod flows_cost;
 mod geneve;
 mod gone;
 mod hardware;
+mod ipv6;
 mod naming;
 
 use std::collections::BTreeSet;
@@ -23,7 +24,7 @@ use netlink_packet_route::link::{
 use virtax_network_maps::{self as maps, Address, names};
 
 use crate::netlink::{Change, Netlink};
-use crate::network::{TAPS, table};
+use crate::network::{TAPS, TAPS6, table};
 use crate::{
     Action, Block, CardName, DEVICE, Egress, Error, HostKind, HostRoute, NetRoute, Network,
     NetworkId, Outside, Place, Ports, Position, Protocol, ReplyRoute, Routes, Rule, Scope,
@@ -107,6 +108,7 @@ fn checked_for_all<T: Send>(all: &str, name: &str, test: impl FnOnce(Settings) -
         single_node: None,
         owners: None,
         single_node_ingress: false,
+        ipv6: None,
     };
     std::thread::scope(|scope| {
         scope
@@ -296,6 +298,7 @@ fn a_single_node_refuses_a_range_whose_answers_leave_from_the_worker() {
         single_node: Some(PathBuf::from("/nowhere/single-node")),
         owners: None,
         single_node_ingress: false,
+        ipv6: None,
     });
     assert!(
         matches!(opened, Err(Error::AnsweredFromOnASingleNode)),
@@ -327,6 +330,7 @@ fn the_network_opens_only_with_a_gateway_among_the_hosts_of_the_range() {
             single_node: None,
             owners: None,
             single_node_ingress: false,
+            ipv6: None,
         });
         assert!(
             matches!(opened, Err(Error::Gateway { .. })),

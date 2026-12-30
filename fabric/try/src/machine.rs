@@ -175,6 +175,7 @@ fn main() -> anyhow::Result<()> {
         single_node: None,
         owners: None,
         single_node_ingress: false,
+        ipv6: None,
         endpoint: Some(Endpoint {
             address: args.endpoint,
             router: virtax_fabric_maps::router_address(args.endpoint.octets()),

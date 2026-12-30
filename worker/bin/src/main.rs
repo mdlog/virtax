@@ -176,6 +176,25 @@ struct NodeFlags {
     /// public address as a caller from outside does.
     #[arg(long)]
     single_node_pins: Option<PathBuf>,
+    /// The first 64 bits of every machine's IPv6 address, as
+    /// fd5a:172b:1::/64, the same on every worker of the cluster. With none,
+    /// machines have IPv4 alone.
+    #[arg(long = "ipv6-prefix", value_parser = ipv6_prefix)]
+    ipv6_prefix: Option<virtax_network::Ipv6Prefix>,
+    /// How machines reach the outside over IPv6: `nat`, under the worker's
+    /// own address, or `direct`, under their own, the prefix being the one
+    /// of the card's own link.
+    #[arg(
+        long = "ipv6-outside",
+        value_parser = ipv6_outside,
+        default_value = "nat",
+        requires = "ipv6_prefix"
+    )]
+    ipv6_outside: virtax_network::Ipv6Outside,
+    /// The card what machines send to the outside over IPv6 leaves by: the
+    /// `--outside` card when not given.
+    #[arg(long = "ipv6-card", requires = "ipv6_prefix")]
+    ipv6_card: Option<String>,
     #[arg(long, requires = "assets")]
     library: Option<String>,
     #[arg(long)]
@@ -349,6 +368,44 @@ fn architecture(text: &str) -> Result<crate::state::Architecture, String> {
         "arm64" => Ok(crate::state::Architecture::Arm64),
         other => Err(format!("{other} is no architecture: x86-64 or arm64")),
     }
+}
+
+fn ipv6_prefix(text: &str) -> Result<virtax_network::Ipv6Prefix, String> {
+    virtax_network::Ipv6::prefix(text).map_err(|error| error.to_string())
+}
+
+fn ipv6_outside(text: &str) -> Result<virtax_network::Ipv6Outside, String> {
+    match text {
+        "nat" => Ok(virtax_network::Ipv6Outside::Nat),
+        "direct" => Ok(virtax_network::Ipv6Outside::Direct),
+        other => Err(format!(
+            "{other} is no way to the outside over IPv6: nat or direct"
+        )),
+    }
+}
+
+/// IPv6 for the machines as the flags give it: none without a prefix, and
+/// the `--outside` card where no card of its own is named.
+fn ipv6(flags: &NodeFlags) -> anyhow::Result<Option<virtax_network::Ipv6>> {
+    let Some(prefix) = flags.ipv6_prefix else {
+        return Ok(None);
+    };
+    let card: Option<virtax_network::CardName> = flags
+        .ipv6_card
+        .as_ref()
+        .or(flags.outside.as_ref())
+        .map(|card| card.parse())
+        .transpose()?;
+    if flags.ipv6_outside == virtax_network::Ipv6Outside::Direct && card.is_none() {
+        anyhow::bail!(
+            "--ipv6-outside direct gives machines their own addresses on a card's link, and no card is named: --ipv6-card or --outside"
+        );
+    }
+    Ok(Some(virtax_network::Ipv6 {
+        prefix,
+        outside: flags.ipv6_outside,
+        card,
+    }))
 }
 
 fn disk(text: &str) -> Result<Disk, String> {
@@ -824,6 +881,7 @@ fn network(
         single_node: flags.single_node_pins.clone(),
         owners: Some(flags.held.with_file_name("owners")),
         single_node_ingress: false,
+        ipv6: ipv6(flags)?,
     })?)
 }
 
@@ -1318,3 +1376,7 @@ async fn serve<C: cluster::Cluster>(
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "main_tests.rs"]
+mod tests;

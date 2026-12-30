@@ -47,6 +47,21 @@ pub enum Error {
     Prefix(u8),
     #[error("{0:?} is not an IPv4 block, an address and a prefix length such as 10.64.0.0/10")]
     Block(String),
+    #[error(
+        "{0:?} is not an IPv6 prefix for the machines, an address and the length 64 such as fd5a:172b:1::/64"
+    )]
+    Prefix6(String),
+    #[error(
+        "the IPv6 prefix {written} has bits set after its first 64, which are a machine's to set: the prefix is {prefix}/64"
+    )]
+    Prefix6Bits {
+        written: String,
+        prefix: std::net::Ipv6Addr,
+    },
+    #[error(
+        "machines are given their own IPv6 addresses on the outside (direct) only by a card whose link has the prefix, and none is named"
+    )]
+    NoCardForDirect,
     #[error("the gateway {gateway} is not a host address of the machines' range {addresses}")]
     Gateway { gateway: Ipv4Addr, addresses: Block },
     #[error(

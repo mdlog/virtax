@@ -184,6 +184,7 @@ fn settings(host: &Host) -> anyhow::Result<Settings> {
         single_node: None,
         owners: None,
         single_node_ingress: false,
+        ipv6: None,
     })
 }
 
