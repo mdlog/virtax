@@ -221,6 +221,30 @@ blocks = ["203.0.113.11/32"]
 # outside leaves by (NAT). Said once for every worker; a worker's own `outside`
 # wins. Left out, machines reach nothing outside.
 outside = "eth0"
+# Optional: IPv6 for machines (off when left out). `ipv6_prefix` is the first 64
+# bits of every machine's IPv6 address, a /64 that is the same on every worker. The
+# rest of the address is the machine's IPv4 address, in the interface identifier a
+# Linux guest makes of its card by itself: the cluster keeps nothing more for it,
+# and it stays the machine's on whichever worker the machine runs. A name of a
+# machine's network is answered with these addresses too (AAAA).
+# `ipv6_outside` says how what machines send to the outside over IPv6 leaves:
+#   - "nat" (default): under the worker's own IPv6 address. Any /64 of your own
+#     does, such as a unique local one (fd, then 40 bits of your own choosing).
+#   - "direct": under each machine's own address. The prefix is then one the
+#     outside sends to the link the workers' card is on, where each worker answers
+#     for the addresses of its machines; of what the outside opens, only a
+#     machine's public ports are let in.
+# virtax-install makes each worker's host forward IPv6 (net.ipv6.conf.all.forwarding
+# = 1), and first sets a card by which the kernel took a default route from a
+# router's advertisement to go on taking them (accept_ra = 2). A worker of a release
+# that does not know the keys does not start with them: virtax-install refuses to
+# write them until every node runs a release that knows them, so install the release
+# first, then set them.
+# ipv6_prefix = "fd5a:172b:1::/64"
+# ipv6_outside = "nat"
+# Optional: the card machines' IPv6 leaves by, where it is not `outside`. Said once
+# for every worker; a worker's own `ipv6_card` wins.
+# ipv6_card = "eth1"
 # Optional: memory overcommit multiplier (>= 1.0) or "disabled". When left out, 2.0
 # on a worker with put_away and 1.0 on one without: without put_away nothing gives
 # back what a machine wrote, so machines that write all of their memory would run
@@ -335,6 +359,9 @@ at = "192.0.2.20"
 # Optional: this worker's own interface to the outside, where it is not the one
 # said under [cluster.worker].
 # outside = "eth1"
+# Optional: this worker's own card for machines' IPv6, where it is not the one said
+# under [cluster.worker] (never its own ipv6_prefix: every worker has the same).
+# ipv6_card = "eth2"
 # Optional: this host's endpoint in an EVPN fabric (see [cluster.evpn]): its AS
 # number and its endpoint address, both given by whoever runs the fabric, and
 # `links` as well when this host's are not the ones said under cluster.

@@ -17,10 +17,11 @@ fn ensure(root: &Path) -> String {
     let output = Command::new("bash")
         .arg("-c")
         .arg(format!(
-            "set -euo pipefail\nsay() {{ printf '%s\\n' \"$*\"; }}\nforward_root={}\n{}\n{}\n{}\nensure_forwarding",
+            "set -euo pipefail\nsay() {{ printf '%s\\n' \"$*\"; }}\nforward_root={}\n{}\n{}\n{}\n{}\nensure_forwarding",
             root.display(),
             function("put_whole"),
             function("put_text"),
+            function("keep_forwarding"),
             function("ensure_forwarding"),
         ))
         .output()

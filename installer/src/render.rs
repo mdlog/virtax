@@ -800,6 +800,19 @@ fn render_worker_env(node: &WorkerNode) -> Result<String> {
     if node.single_node {
         args.extend(crate::one_host::WORKER_FLAGS.map(str::to_owned));
     }
+    // Last, and only under a prefix: a worker whose machines have no IPv6 is given the arguments it always was.
+    if let Some(prefix) = node.ipv6_prefix {
+        args.push("--ipv6-prefix".to_owned());
+        args.push(prefix.to_string());
+        if let Some(outside) = node.ipv6_outside {
+            args.push("--ipv6-outside".to_owned());
+            args.push(outside.as_flag().to_owned());
+        }
+        if let Some(card) = &node.ipv6_card {
+            args.push("--ipv6-card".to_owned());
+            args.push(card.clone());
+        }
+    }
     Ok(format!("VIRTAX_WORKER_ARGS=\"{}\"\n", args.join(" ")))
 }
 

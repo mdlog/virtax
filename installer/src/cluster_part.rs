@@ -10,7 +10,15 @@ use toml::{Table, Value};
 const EVERY_NODE: [&str; 3] = ["ssh", "at", "listen"];
 
 /// The settings every worker takes from `[cluster.worker]`.
-const EVERY_WORKER: [&str; 4] = ["outside", "overcommit", "put_away", "storage"];
+const EVERY_WORKER: [&str; 7] = [
+    "outside",
+    "ipv6_prefix",
+    "ipv6_outside",
+    "ipv6_card",
+    "overcommit",
+    "put_away",
+    "storage",
+];
 
 /// Of a worker's storage, what `[cluster.worker.storage]` may say.
 const EVERY_STORAGE: [&str; 5] = [

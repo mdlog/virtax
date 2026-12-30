@@ -1,3 +1,4 @@
+pub mod advertise;
 mod boundary;
 mod conntrack;
 mod edge;

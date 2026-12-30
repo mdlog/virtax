@@ -1269,6 +1269,7 @@ async fn serve<C: cluster::Cluster>(
             gateway,
             speaks.is_some().then(|| virtax_network::DEVICE.to_owned()),
             upstream,
+            None,
             cluster.clone(),
             stop.clone(),
         )
