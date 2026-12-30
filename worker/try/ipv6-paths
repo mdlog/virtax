@@ -1,0 +1,612 @@
+#!/bin/bash
+# The IPv6 paths of machines, each claim judged against a running cluster whose workers were given an IPv6 prefix,
+# as a caller (vx and the control API; ssh to the two workers to read their hosts' own addresses, and to the
+# outside host to run its echo server and to ask from there).
+#
+# paths-a on WORKER_A and paths-b on WORKER_B share a network; paths-c, on WORKER_B, is on another. Each echoes on
+# its ports 7000 and 7001 (ipv6-flows.py serve). One line, PASS or FAIL, for each claim:
+#   address   each machine's eth0 has, by its own kernel, the address IPV6_PREFIX + the modified EUI-64 of
+#             02:00:<its IPv4 address>, worked out here from its IPv4 address and never read from the cluster
+#   route     its only default route is its gateway's link-local address, made the same way
+#   echo      a and b answer each other's echo requests, with 1400 bytes of data too (the tunnel's room)
+#   tcp       a and b each have a line echoed by the other's port 7000
+#   name      the name b is known by on the network answers AAAA from a with b's address
+#   apart     c reaches neither a nor b, and they do not reach c: no echo request answered, no TCP connection
+#   gateway   the gateway's address under the prefix answers a no TCP on JUDGE_HOST_PORTS (a refusal is an answer)
+#   host      no address of the host a runs on, nor of the other worker's, answers a an echo request or TCP 22
+#   outside   a and b each have a line echoed by IPV6_OUTSIDE (an echo server this script starts on
+#             IPV6_OUTSIDE_SSH for the run) and JUDGE_BULK bytes sent there come back the same; what address the
+#             outside saw: in `direct` the machine's own, in `nat` one of its worker's host. The mode is IPV6_MODE,
+#             or worked out from what the outside saw of a, and said
+#   inbound   `direct` only, asked from the outside host (from IPV6_OUTSIDE's address): an echo request to a is
+#             not answered and its port 7000 does not open; a public port of JUDGE_RANGE allocated to a's port
+#             7000 opens exactly that port (7001 stays closed, and b's 7000); released, it is closed again
+#   probe     `direct` only, while a's port 7000 is published: raw TCP segments from the outside host (as root
+#             there) to a's unpublished ports 7001, which listens, and 7009, where nothing does. A bare SYN to 7001
+#             gets nothing back and does not reach a. A segment with only ACK set, with only FIN set, and with no
+#             flag set gets the same answer from 7001 as from 7009: an unpublished port's answer does not tell
+#             whether it listens. What came back, and whether the segment reached a, is said for each
+#   never     IPV6_NEVER, addresses the workers were told never to reach (--ipv6-never): each answers the host of
+#             a's worker and of b's (a line echoed, asked over ssh there), and a and b get no echo reply and no TCP
+#             answer from it, while they still have a line echoed by IPV6_OUTSIDE
+#   move      a is moved JUDGE_MOVES (2) times, back and forth, under an echo request every 50 ms from b and one
+#             from a itself to the outside: per move, for each, how many were lost and the longest time without
+#             an answer; afterwards a has the same address and default route
+#   wake      a is hibernated and woken on the other worker (the one it slept on is excluded for the wake, and
+#             included again): it has the same address, and a and b answer each other
+# FAIL: a claim above that does not hold; an echo that answers nothing for longer than JUDGE_GAP (2 s) across a
+# move, or nothing before the moves; a move or a wake refused, not over in JUDGE_WAIT, or ending on the wrong
+# worker. NOT JUDGED, never FAIL, is said of what this run could not try: the outside claims without
+# IPV6_OUTSIDE, inbound and probe in `nat` or where the outside host gives no root (sudo -n) or a SYN to the
+# published port shows no answer, never without IPV6_NEVER or where its address answers a worker's host no more
+# than its machine, a host without an address of its own. The run ends with FAIL and status 1 when
+# any claim failed. Then everything the run made is removed, from its own list of ids, never by a name
+# (JUDGE_KEEP=1 keeps it).
+#
+# usage: ipv6-paths [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
+# needs: vx (or VX=...), jq, python3, ssh to both workers and to IPV6_OUTSIDE_SSH (python3 there).
+# IPV6_PREFIX (the workers' --ipv6-prefix; taken from a's own address unless given, and said), IPV6_MODE (direct
+# or nat), IPV6_OUTSIDE ("[2001:db8::1]:17000"), IPV6_OUTSIDE_SSH (the host of IPV6_OUTSIDE), IPV6_OUTSIDE_FROM
+# (the address the outside host asks from: IPV6_OUTSIDE's), IPV6_NEVER ("[fd00:98::1]:17000 ..."), JUDGE_SSH ("worker-0=ubuntu@10.0.0.1 ..."),
+# JUDGE_SSH_OPTIONS (words for every ssh, such as "-F FILE"), JUDGE_RANGE (public), JUDGE_MOVES (2), JUDGE_WAIT
+# (300), JUDGE_GAP (2), JUDGE_BULK (20000000; 0 for none), JUDGE_HOST_PORTS ("22 53 7403"), JUDGE_WAKE (1; 0
+# leaves the wake out, and no worker is excluded), JUDGE_IMAGE (docker.io/library/python:3.12-alpine),
+# JUDGE_KEEP=1.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+a=${1:-worker-0}
+b=${2:-worker-1}
+vx=${VX:-vx}
+range=${JUDGE_RANGE:-public}
+moves=${JUDGE_MOVES:-2}
+wait_for=${JUDGE_WAIT:-300}
+gap_ms=$(awk -v s="${JUDGE_GAP:-2}" 'BEGIN { printf "%d", s * 1000 }')
+bulk=${JUDGE_BULK:-20000000}
+host_ports=${JUDGE_HOST_PORTS:-22 53 7403}
+image=${JUDGE_IMAGE:-docker.io/library/python:3.12-alpine}
+mode=${IPV6_MODE:-}
+outside=${IPV6_OUTSIDE:-}
+out_host=${outside%]:*}
+out_host=${out_host#[}
+out_port=${outside##*]:}
+outside_ssh=${IPV6_OUTSIDE_SSH:-$out_host}
+outside_from=${IPV6_OUTSIDE_FROM:-$out_host}
+flows=$(cat "$here/ipv6-flows.py")
+state=$(mktemp -d "${TMPDIR:-/tmp}/ipv6-paths.XXXXXX")
+began=$(date -u +%Y-%m-%dT%H:%M:%S)
+touch "$state/made" "$state/failures" "$state/claims"
+
+say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+json() { "$vx" --json "$@"; }
+now() { date +%s.%N; }
+# One claim: PASS, FAIL or "NOT JUDGED", its name, and what was seen.
+claim() {
+    printf '%-10s %-18s %s\n' "$1" "$2" "$3" | tee -a "$state/claims"
+    [ "$1" = FAIL ] && printf '%s %s: %s\n' "$(date -u +%H:%M:%S)" "$2" "$3" >>"$state/failures"
+    return 0
+}
+id_of() { cat "$state/$1.id"; }
+on_of() { json machine get "$1" 2>/dev/null | jq -r '.on // "-"'; }
+other_of() { [ "$1" = "$a" ] && echo "$b" || echo "$a"; }
+ssh_to() {
+    local pair
+    for pair in ${JUDGE_SSH:-}; do
+        [ "${pair%%=*}" = "$1" ] && { echo "${pair#*=}"; return; }
+    done
+    echo "$1"
+}
+# shellcheck disable=SC2086
+on_host() { ssh ${JUDGE_SSH_OPTIONS:-} -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "$2"; }
+# vx machine exec with ARGS, asked again for up to 5 s while the cluster answers that it has no such machine, as
+# it may for a moment after a move. Its stdout is the last answer's; what it wrote on stderr goes to the run's notes.
+exec_in() {
+    local began answer status err
+    began=$(now)
+    err=$(mktemp "$state/exec.XXXXXX")
+    while :; do
+        answer=$("$vx" machine exec --no-terminal "$@" 2>"$err")
+        status=$?
+        if [ $status -ne 0 ] && grep -q "no such machine" "$err" && awk -v a="$began" -v b="$(now)" 'BEGIN { exit !(b - a < 5) }'; then
+            sleep 0.2
+            continue
+        fi
+        break
+    done
+    printf '%s' "$answer"
+    [ -n "$answer" ] && echo
+    cat "$err" >>"$state/exec.err"
+    rm -f "$err"
+    return $status
+}
+# ipv6-flows.py with ARGS in machine NAME: its one line of JSON.
+inside() {
+    local name=$1
+    shift
+    exec_in --timeout "${INSIDE_TIMEOUT:-40s}" "$(id_of "$name")" -- python3 -c "$flows" "$@" | tail -n 1
+}
+# ipv6-flows.py with ARGS on the outside host: its one line of JSON.
+from_outside() { on_host "$outside_ssh" "python3 -I /tmp/ipv6-paths-flows.py $*" 2>>"$state/exec.err" | tail -n 1; }
+# Two echo requests from the outside host to ADDRESS, as JSON: ipv6-flows.py's own, as root where sudo -n is
+# there (an echo request needs a raw socket, or the kernel's leave to do without), else the host's ping.
+outside_ping() {
+    local said
+    said=$(on_host "$outside_ssh" "if sudo -n true 2>/dev/null; then sudo -n python3 -I /tmp/ipv6-paths-flows.py ping $1 2 56 $outside_from; else python3 -I /tmp/ipv6-paths-flows.py ping $1 2 56 $outside_from; fi" 2>>"$state/exec.err" | tail -n 1)
+    if [ "$(field "$said" .sent)" != 2 ]; then
+        said=$(on_host "$outside_ssh" "ping -6 -n -c 2 -W 1 -I $outside_from $1" 2>>"$state/exec.err" | sed -n 's/^\([0-9]*\) packets transmitted, \([0-9]*\) received.*/{"sent": \1, "answered": \2, "why": "the host'"'"'s ping"}/p')
+    fi
+    printf '%s\n' "${said:-{\"sent\": 0, \"answered\": 0, \"why\": \"no echo request could be sent from the outside host\"\}}"
+}
+# ipv6-flows.py with ARGS started in machine NAME, left running there.
+start_inside() {
+    local name=$1
+    shift
+    exec_in --timeout 20s "$(id_of "$name")" -- sh -c 'nohup python3 -c "$0" "$@" >/dev/null 2>&1 </dev/null &' "$flows" "$@" >/dev/null
+}
+field() { jq -r "$2" <<<"$1" 2>/dev/null; }
+# NAME's clock minus this host's, in seconds, from the tightest of three asks.
+offset_of() {
+    local t0 t1 said best="" off=0
+    for _ in 1 2 3; do
+        t0=$(date +%s%N)
+        said=$(exec_in --timeout 10s "$(id_of "$1")" -- python3 -S -c 'import time; print(time.time_ns())' | tail -n 1)
+        t1=$(date +%s%N)
+        [[ "$said" =~ ^[0-9]+$ ]] || continue
+        if [ -z "$best" ] || [ $((t1 - t0)) -lt "$best" ]; then
+            best=$((t1 - t0))
+            off=$((said - (t0 + t1) / 2))
+        fi
+    done
+    [ -n "$best" ] || { echo 0; return 1; }
+    awk -v o="$off" 'BEGIN { printf "%.3f", o / 1e9 }'
+}
+
+# Makes machine NAME on worker ON in NETWORK, echoing on its ports 7000 and 7001, known on its network as NAME.
+make_machine() {
+    local name=$1 on=$2 net=$3 disk made
+    disk=$(json disk copy --name "$name-disk" "$base" | jq -r '.id // empty')
+    [ -n "$disk" ] || { say "$name: no copy of the image disk"; return 1; }
+    echo "disk $disk" >>"$state/made"
+    "$vx" disk wait "$disk" >/dev/null || { say "$name: its disk is not ready"; return 1; }
+    made=$(json machine create --name "$name" --on "$on" --memory 1G --net "eth0=$net" --known-as "eth0=$name" \
+        --command python3 --command=-c --command "$flows" --command=serve --command=7000 --command=7001 "$disk" 2>&1)
+    jq -e .id <<<"$made" >/dev/null 2>&1 || { say "$name: not made: $(tr '\n' ' ' <<<"$made" | cut -c1-300)"; return 1; }
+    jq -r .id <<<"$made" >"$state/$name.id"
+    echo "machine $(id_of "$name")" >>"$state/made"
+    local until=$((SECONDS + 600))
+    local is
+    until is=$(json machine get "$(id_of "$name")") && [ "$(jq -r '.phase' <<<"$is")" = running ]; do
+        [ "$(jq -r '.ended // empty | tostring' <<<"$is")" = "" ] || { say "$name: its command ended at once: $(jq -c .ended <<<"$is")"; return 1; }
+        [ $SECONDS -lt $until ] || { say "$name: not running within 10 minutes"; return 1; }
+        sleep 2
+    done
+    until exec_in --timeout 10s "$(id_of "$name")" -- true >/dev/null 2>&1; do
+        [ $SECONDS -lt $until ] || { say "$name: nothing answers inside within 10 minutes"; return 1; }
+        sleep 2
+    done
+}
+
+# What NAME's kernel says of its eth0, once it has an address that is no longer tried (asked for up to SECONDS).
+own_of() {
+    local name=$1 until=$((SECONDS + ${2:-30})) said
+    while :; do
+        said=$(inside "$name" self eth0)
+        [ "$(field "$said" '.global | length')" -gt 0 ] 2>/dev/null && break
+        [ $SECONDS -lt $until ] || break
+        sleep 0.5
+    done
+    printf '%s\n' "$said"
+}
+
+# COUNT echo requests with BYTES of data from machine FROM to ADDRESS: "answered of sent".
+echoed() {
+    local said
+    said=$(inside "$1" ping "$2" "${3:-5}" "${4:-56}")
+    echo "$(field "$said" .answered) of $(field "$said" .sent)"
+}
+
+# The claim NAME that machine FROM does not reach ADDRESS (the words WHAT): no echo request answered, and no TCP
+# connection to PORT; a refusal fails it too when REFUSAL is "fails".
+unreached() {
+    local name=$1 from=$2 address=$3 what=$4 port=${5:-7000} refusal=${6:-passes} pings tcp
+    pings=$(echoed "$from" "$address" 2)
+    tcp=$(inside "$from" once "$address" "$port" - 2)
+    if [ "${pings%% *}" != 0 ] || [ "$(field "$tcp" .ok)" != false ] || { [ "$refusal" = fails ] && [ "$(field "$tcp" .why)" = refused ]; }; then
+        claim FAIL "$name" "$what: echo requests answered $pings, TCP $port: $(field "$tcp" 'if .ok then "CONNECTED" else .why end')"
+    else
+        claim PASS "$name" "$what: echo requests answered $pings, TCP $port: $(field "$tcp" .why | cut -c1-40)"
+    fi
+}
+
+# Whether the outside host has a line echoed by ADDRESS PORT: "open" or why not, asked for up to SECONDS until it
+# is WANTED (open or closed).
+from_outside_port() {
+    local address=$1 port=$2 wanted=$3 until=$((SECONDS + ${4:-0})) said got
+    while :; do
+        said=$(from_outside once "$address" "$port" "$outside_from" 3)
+        got=$([ "$(field "$said" .ok)" = true ] && echo open || echo closed)
+        [ "$got" = "$wanted" ] || [ $SECONDS -ge $until ] && break
+        sleep 0.5
+    done
+    [ "$got" = open ] && echo open || echo "closed ($(field "$said" .why | cut -c1-40))"
+}
+
+# probe: raw segments from the outside host to paths-a, while its port 7000 is published.
+probes() {
+    local list="7000:syn 7001:syn 7001:ack 7009:ack 7001:fin 7009:fin 7001:none 7009:none" got heard listener
+    exec_in --timeout 60s "$(id_of paths-a)" -- python3 -c "$flows" heard 16 7000 7001 7009 >"$state/probes.heard" 2>>"$state/exec.err" &
+    listener=$!
+    for _ in $(seq 1 100); do
+        grep -q '^listening' "$state/probes.heard" 2>/dev/null && break
+        sleep 0.1
+    done
+    # shellcheck disable=SC2086
+    got=$(on_host "$outside_ssh" "sudo -n python3 -I /tmp/ipv6-paths-flows.py probes $A $outside_from 1 $list" 2>>"$state/exec.err" | tail -n 1)
+    wait "$listener"
+    printf '%s\n' "$got" >"$state/probes.sent"
+    heard=$(tail -n 1 "$state/probes.heard")
+    # What came back to the segment SENT to PORT, and whether paths-a itself saw that segment arrive.
+    back() { jq -r --argjson port "$1" --arg sent "$2" '.probes[] | select(.port == $port and .sent == $sent) | if .why != "" then "not sent (\(.why))" elif (.back | length) == 0 then "nothing" else (.back | join(", ")) end' <<<"$got" 2>/dev/null; }
+    reached() {
+        local from
+        from=$(jq -r --argjson port "$1" --arg sent "$2" '.probes[] | select(.port == $port and .sent == $sent) | .from_port' <<<"$got" 2>/dev/null)
+        jq -r --argjson port "$1" --argjson from "${from:-0}" '[.heard[] | select(.to == $port and .from_port == $from)] | if length > 0 then "reached paths-a" else "did not reach paths-a" end' <<<"$heard" 2>/dev/null
+    }
+    if [ "$(field "$got" '.probes | length')" != 8 ]; then
+        claim "NOT JUDGED" "probe" "the outside host sent no raw segments (it needs sudo -n and python3 there): $(field "$got" .why)$([ -n "$got" ] || echo "no root")"
+        return
+    fi
+    if [[ "$(back 7000 SYN)" != *SYN+ACK* ]] || [ "$(field "$heard" '.heard | length')" = "" ]; then
+        claim "NOT JUDGED" "probe" "a bare SYN to the published port 7000 came back as '$(back 7000 SYN)', not SYN+ACK, or paths-a could not listen ($(field "$heard" .why)): the probes show nothing"
+        return
+    fi
+    local syn listens closed kind name
+    syn=$(back 7001 SYN)
+    if [ "$syn" = nothing ] && [ "$(reached 7001 SYN)" = "did not reach paths-a" ]; then
+        claim PASS "probe syn" "a bare SYN from the outside to paths-a's unpublished port 7001, which listens, gets nothing back and did not reach paths-a (one to the published 7000 came back SYN+ACK)"
+    else
+        claim FAIL "probe syn" "a bare SYN from the outside to paths-a's unpublished port 7001: $syn came back, and it $(reached 7001 SYN)"
+    fi
+    for kind in ACK FIN none; do
+        name=$([ "$kind" = none ] && echo "no flag set" || echo "only $kind set")
+        listens=$(back 7001 "$kind")
+        closed=$(back 7009 "$kind")
+        if [ "$listens" = "$closed" ]; then
+            claim PASS "probe ${kind,,}" "a segment with $name gets the same answer from an unpublished port that listens (7001: $listens; it $(reached 7001 "$kind")) and one that is closed (7009: $closed; it $(reached 7009 "$kind"))"
+        else
+            claim FAIL "probe ${kind,,}" "an unpublished port's answer tells whether it listens: to a segment with $name, 7001 (listening) answers $listens (it $(reached 7001 "$kind")), 7009 (closed) answers $closed (it $(reached 7009 "$kind"))"
+        fi
+    done
+}
+
+cleanup() {
+    [ -e "$state/outside.pid" ] && on_host "$outside_ssh" "kill $(cat "$state/outside.pid"); rm -f /tmp/ipv6-paths-flows.py" >/dev/null 2>&1
+    [ -e "$state/excluded" ] && { "$vx" node include "$(cat "$state/excluded")" >/dev/null 2>&1 || say "NOT INCLUDED AGAIN: $(cat "$state/excluded")"; }
+    [ "${JUDGE_KEEP:-0}" = 1 ] && { say "kept: $(tr '\n' ' ' <"$state/made")"; return; }
+    while read -r id <&3; do "$vx" port release "$id" >/dev/null 2>&1; done 3< <(awk '$1 == "port" { print $2 }' "$state/made")
+    while read -r id <&3; do
+        "$vx" machine stop "$id" --force --wait >/dev/null 2>&1
+        "$vx" machine remove "$id" >/dev/null 2>&1 || say "not removed: machine $id"
+    done 3< <(awk '$1 == "machine" { print $2 }' "$state/made")
+    grep -q '^disk ' "$state/made" && sleep 5
+    while read -r id <&3; do "$vx" disk remove "$id" >/dev/null 2>&1; done 3< <(awk '$1 == "disk" { print $2 }' "$state/made")
+    [ -n "${base:-}" ] && "$vx" disk remove "$base" >/dev/null 2>&1
+    while read -r id <&3; do
+        for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && break; sleep 5; done
+    done 3< <(awk '$1 == "network" { print $2 }' "$state/made")
+}
+. "$here/alone.sh"
+alone_or_refuse ipv6-paths "$vx" --json machine list
+trap cleanup EXIT
+
+case "$mode" in "" | direct | nat) ;; *) say "IPV6_MODE is direct or nat, not '$mode'"; exit 2 ;; esac
+for worker in "$a" "$b"; do
+    on_host "$worker" true 2>/dev/null ||
+        { say "cannot read $worker's own addresses: ssh $(ssh_to "$worker") does not work (JUDGE_SSH)"; exit 2; }
+    on_host "$worker" "ip -6 -o addr show scope global" 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4 }' >"$state/host.$worker"
+done
+if [ -n "$outside" ]; then
+    [ "$out_host" != "$outside" ] && [[ "$out_port" =~ ^[0-9]+$ ]] || { say "IPV6_OUTSIDE is \"[ADDRESS]:PORT\", not '$outside'"; exit 2; }
+    on_host "$outside_ssh" 'command -v python3' >/dev/null 2>&1 || { say "cannot run the outside echo server on $outside_ssh"; exit 2; }
+    printf '%s' "$flows" | on_host "$outside_ssh" "cat > /tmp/ipv6-paths-flows.py && (setsid python3 -I /tmp/ipv6-paths-flows.py serve $out_port >/dev/null 2>&1 & echo \$!)" >"$state/outside.pid"
+    sleep 1
+    [ "$(field "$(from_outside once "$out_host" "$out_port" - 3)" .ok)" = true ] ||
+        { say "the echo server on $outside_ssh does not answer on $outside (is the port taken?)"; exit 2; }
+fi
+
+network=$(json network create --name paths-net | jq -r '.id // empty')
+[ -n "$network" ] || { say "the network paths-net is not made"; exit 2; }
+echo "network $network" >>"$state/made"
+other=$(json network create --name paths-other | jq -r '.id // empty')
+[ -n "$other" ] || { say "the network paths-other is not made"; exit 2; }
+echo "network $other" >>"$state/made"
+base=$(json disk from-image "$image" --name paths-image | jq -r '.id // empty')
+[ -n "$base" ] || { say "the image disk is not made"; exit 2; }
+"$vx" disk wait "$base" >/dev/null || { say "the image disk is not ready"; exit 2; }
+make_machine paths-a "$a" "$network" && make_machine paths-b "$b" "$network" && make_machine paths-c "$b" "$other" ||
+    { say "the machines are not made; nothing is judged"; exit 2; }
+
+# address, route: what each machine must have, worked out from its IPv4 address, against what its kernel has.
+prefix=${IPV6_PREFIX:-}
+for name in paths-a paths-b paths-c; do
+    own=$(own_of "$name")
+    printf '%s\n' "$own" >"$state/$name.own"
+    v4=$(field "$own" .v4)
+    if [ -z "$prefix" ]; then
+        prefix=$(field "$own" '.global[0] // empty')
+        [ -n "$prefix" ] && say "IPV6_PREFIX is not given: the prefix is taken from $name's own address $prefix, so its address claim says its interface id only"
+    fi
+    [ -n "$v4" ] && [ -n "$prefix" ] || { claim FAIL "address ${name#paths-}" "$name on $(on_of "$(id_of "$name")") has no address to judge: its kernel says $(tr -d '\n' <<<"$own" | cut -c1-200)"; continue; }
+    want=$(python3 -I "$here/ipv6-flows.py" expect "$prefix" "$v4" "$(field "$own" .gateway4)")
+    printf '%s\n' "$want" >"$state/$name.want"
+    field "$want" .address >"$state/$name.address"
+    if [ "$(field "$own" '.global | join(" ")')" = "$(field "$want" .address)" ] && [ "$(field "$own" .hardware)" = "$(field "$want" .hardware)" ]; then
+        claim PASS "address ${name#paths-}" "$name on $(on_of "$(id_of "$name")"): $v4 (${name}'s hardware address $(field "$own" .hardware)) gives $(field "$want" .address), and its kernel has that address and no other"
+    else
+        claim FAIL "address ${name#paths-}" "$name: $v4 gives $(field "$want" .address) (hardware $(field "$want" .hardware)); its kernel has [$(field "$own" '.global | join(" ")')], being tried [$(field "$own" '.tentative | join(" ")')], hardware $(field "$own" .hardware)"
+    fi
+    if [ "$(field "$own" '.default6 | join(" ")')" = "$(field "$want" .gateway_link)" ]; then
+        claim PASS "route ${name#paths-}" "$name's only default route is $(field "$want" .gateway_link), its gateway $(field "$own" .gateway4)'s link-local address"
+    else
+        claim FAIL "route ${name#paths-}" "$name's default routes are [$(field "$own" '.default6 | join(" ")')], not the gateway's link-local address $(field "$want" .gateway_link)"
+    fi
+done
+for name in paths-a paths-b paths-c; do
+    [ -s "$state/$name.address" ] || { say "not every machine has an address; nothing more is judged"; exit 1; }
+done
+A=$(cat "$state/paths-a.address")
+B=$(cat "$state/paths-b.address")
+C=$(cat "$state/paths-c.address")
+gateway=$(field "$(cat "$state/paths-a.want")" .gateway)
+say "paths-a $A on $a, paths-b $B on $b, paths-c $C on $b in another network; prefix $(field "$(cat "$state/paths-a.want")" .prefix)"
+
+# echo, tcp, name: one network on two workers.
+for pair in "paths-a $B a>b" "paths-b $A b>a"; do
+    read -r from to way <<<"$pair"
+    got=$(echoed "$from" "$to" 5)
+    [ "$got" = "5 of 5" ] && claim PASS "echo $way" "echo requests answered $got" || claim FAIL "echo $way" "echo requests answered $got"
+    got=$(echoed "$from" "$to" 3 1400)
+    [ "$got" = "3 of 3" ] && claim PASS "echo $way 1400" "with 1400 bytes of data: answered $got" || claim FAIL "echo $way 1400" "with 1400 bytes of data: answered $got"
+    got=$(inside "$from" once "$to" 7000)
+    [ "$(field "$got" .ok)" = true ] && claim PASS "tcp $way" "a line echoed by [$to]:7000 in $(field "$got" .ms) ms" ||
+        claim FAIL "tcp $way" "no line echoed by [$to]:7000: $(field "$got" .why)"
+done
+got=$(inside paths-a aaaa paths-b)
+[ "$(field "$got" '.addresses | join(" ")')" = "$B" ] && claim PASS "name" "paths-b answers AAAA from paths-a: $B" ||
+    claim FAIL "name" "paths-b asked for AAAA from paths-a gives [$(field "$got" '.addresses | join(" ")')] $(field "$got" .why), not $B"
+
+# apart: another network.
+unreached "apart c>a" paths-c "$A" "paths-c does not reach paths-a"
+unreached "apart c>b" paths-c "$B" "paths-c does not reach paths-b (on its own worker)"
+unreached "apart a>c" paths-a "$C" "paths-a does not reach paths-c"
+unreached "apart b>c" paths-b "$C" "paths-b does not reach paths-c (on its own worker)"
+
+# gateway, host: nothing of a worker's own answers a machine.
+opened=""
+for port in $host_ports; do
+    got=$(inside paths-a once "$gateway" "$port" - 2)
+    { [ "$(field "$got" .ok)" = true ] || [ "$(field "$got" .why)" = refused ]; } && opened+=" $port:$(field "$got" 'if .ok then "CONNECTED" else .why end')"
+done
+[ -z "$opened" ] && claim PASS "gateway" "the gateway's address $gateway answers paths-a no TCP on ports $host_ports (echo requests answered: $(echoed paths-a "$gateway" 2), not judged)" ||
+    claim FAIL "gateway" "the gateway's address $gateway answers paths-a TCP:$opened"
+for worker in "$a" "$b"; do
+    what=$([ "$worker" = "$a" ] && echo "the host paths-a runs on ($worker)" || echo "the other worker's host ($worker)")
+    reached="" tried=""
+    while read -r address <&3; do
+        [ "$address" = "$gateway" ] && continue
+        tried+=" $address"
+        pings=$(echoed paths-a "$address" 2)
+        got=$(inside paths-a once "$address" 22 - 2)
+        { [ "${pings%% *}" != 0 ] || [ "$(field "$got" .ok)" = true ] || [ "$(field "$got" .why)" = refused ]; } &&
+            reached+=" $address (echo $pings, TCP 22 $(field "$got" 'if .ok then "CONNECTED" else .why end'))"
+    done 3<"$state/host.$worker"
+    if [ -z "$tried" ]; then
+        claim "NOT JUDGED" "host $worker" "$what has no address of its own beside the gateway's"
+    elif [ -z "$reached" ]; then
+        claim PASS "host $worker" "$what answers paths-a neither an echo request nor TCP 22 at$tried"
+    else
+        claim FAIL "host $worker" "$what answers paths-a at$reached"
+    fi
+done
+
+# outside, inbound.
+if [ -z "$outside" ]; then
+    claim "NOT JUDGED" "outside" "IPV6_OUTSIDE is not given: nothing is asked of the outside, and nothing from it"
+    mode=${mode:-unknown}
+else
+    for name in paths-a paths-b; do
+        short=${name#paths-}
+        own=$(cat "$state/$name.address")
+        got=$(inside "$name" who "$out_host" "$out_port")
+        saw=$(field "$got" .saw)
+        if [ "$(field "$got" .ok)" != true ]; then
+            claim FAIL "outside $short" "$name has no answer from $outside: $(field "$got" .why)"
+            continue
+        fi
+        if [ -z "$mode" ]; then
+            mode=$([ "$saw" = "$own" ] && echo direct || echo nat)
+            say "IPV6_MODE is not given: '$mode', worked out from what the outside saw of $name ($saw; its own address is $own)"
+        fi
+        on=$(on_of "$(id_of "$name")")
+        if [ "$mode" = direct ] && [ "$saw" = "$own" ]; then
+            claim PASS "outside $short" "$outside answers $name, and saw it come from $saw, the machine's own address (direct)"
+        elif [ "$mode" = nat ] && [ "$saw" != "$own" ] && grep -qxF "$saw" "$state/host.$on"; then
+            claim PASS "outside $short" "$outside answers $name, and saw it come from $saw, an address of its worker $on's host, not its own $own (nat)"
+        else
+            claim FAIL "outside $short" "$outside answers $name, but saw it come from $saw: in $mode that is not $([ "$mode" = direct ] && echo "its own address $own" || echo "an address of $on's host ($(tr '\n' ' ' <"$state/host.$on"))")"
+        fi
+        if [ "$bulk" -gt 0 ]; then
+            got=$(INSIDE_TIMEOUT=180s inside "$name" bulk "$out_host" "$out_port" "$bulk")
+            [ "$(field "$got" .ok)" = true ] && claim PASS "bulk $short" "$bulk bytes sent to $outside by $name came back the same in $(field "$got" .seconds) s (sha256 $(field "$got" .sha256))" ||
+                claim FAIL "bulk $short" "of $bulk bytes sent to $outside by $name, $(field "$got" .bytes) came back in $(field "$got" .seconds) s: $(field "$got" .why)"
+        fi
+    done
+    if [ "$mode" != direct ]; then
+        claim "NOT JUDGED" "inbound" "in $mode a machine has no address the outside reaches"
+    else
+        got=$(outside_ping "$A")
+        if [ "$(field "$got" .sent)" != 2 ]; then
+            claim "NOT JUDGED" "inbound echo" "the outside host could send no echo request: $(field "$got" .why)"
+        elif [ "$(field "$got" .answered)" = 0 ]; then
+            claim PASS "inbound echo" "an echo request from the outside ($outside_from) to paths-a is not answered (0 of 2)"
+        else
+            claim FAIL "inbound echo" "paths-a answers echo requests from the outside ($outside_from): $(field "$got" .answered) of 2"
+        fi
+        got=$(from_outside_port "$A" 7000 closed)
+        [ "$got" != open ] && claim PASS "inbound closed" "paths-a's port 7000, not published, does not open from the outside: $got" ||
+            claim FAIL "inbound closed" "paths-a's port 7000 opens from the outside though no public port points at it"
+        allocated=$(json port allocate "$range" tcp --name paths-in --to "$(id_of paths-a):eth0:7000" 2>&1)
+        port_id=$(jq -r '.id // .name // empty' <<<"$allocated" 2>/dev/null)
+        if [ -z "$port_id" ]; then
+            claim FAIL "inbound public" "no public port of '$range' could be allocated to paths-a's port 7000: $(tr '\n' ' ' <<<"$allocated" | cut -c1-200)"
+        else
+            echo "port $port_id" >>"$state/made"
+            t=$SECONDS
+            got=$(from_outside_port "$A" 7000 open 15)
+            [ "$got" = open ] && claim PASS "inbound public" "with the public port $(jq -r '"\(.address):\(.port)"' <<<"$allocated") allocated to paths-a's port 7000, [$A]:7000 opens from the outside (within $((SECONDS - t)) s)" ||
+                claim FAIL "inbound public" "with a public port allocated to paths-a's port 7000, [$A]:7000 still does not open from the outside: $got"
+            got=$(from_outside_port "$A" 7001 closed)
+            other_got=$(from_outside_port "$B" 7000 closed)
+            [ "$got" != open ] && [ "$other_got" != open ] && claim PASS "inbound only" "exactly that port: paths-a's 7001 stays $got, and paths-b's 7000 $other_got" ||
+                claim FAIL "inbound only" "more than the published port opens from the outside: paths-a's 7001 is $got, paths-b's 7000 is $other_got"
+            [ "$got" = open ] || [ "$(from_outside_port "$A" 7000 open)" = open ] && probes ||
+                claim "NOT JUDGED" "probe" "paths-a's published port does not open from the outside: nothing to set an unpublished port against"
+            "$vx" port release "$port_id" >/dev/null 2>&1 || say "the public port $port_id is not released"
+            t=$SECONDS
+            got=$(from_outside_port "$A" 7000 closed 15)
+            [ "$got" != open ] && claim PASS "inbound released" "the public port released, [$A]:7000 is closed again (within $((SECONDS - t)) s): $got" ||
+                claim FAIL "inbound released" "[$A]:7000 still opens from the outside 15 s after its public port was released"
+        fi
+    fi
+fi
+
+# never: what the operator's never-list names is not reached, though it answers.
+if [ -z "${IPV6_NEVER:-}" ]; then
+    claim "NOT JUDGED" "never" "IPV6_NEVER is not given: no address the workers were told never to reach is tried"
+else
+    for target in $IPV6_NEVER; do
+        never_host=${target%]:*}
+        never_host=${never_host#[}
+        never_port=${target##*]:}
+        for name in paths-a paths-b; do
+            # Silence shows a never-list only where the worker's own host, which sends the same way, is answered.
+            on=$(on_of "$(id_of "$name")")
+            host_got=$(printf '%s' "$flows" | on_host "$on" "python3 -I - once $never_host $never_port - 3" 2>>"$state/exec.err" | tail -n 1)
+            if [ "$(field "$host_got" .ok)" != true ]; then
+                claim "NOT JUDGED" "never ${name#paths-}" "$target does not answer $name's worker's host $on itself ($(field "$host_got" .why)): $name's silence there would show nothing"
+                continue
+            fi
+            pings=$(echoed "$name" "$never_host" 2)
+            got=$(inside "$name" once "$never_host" "$never_port" - 2)
+            still=$([ -n "$outside" ] && inside "$name" once "$out_host" "$out_port" - 3)
+            if [ "${pings%% *}" != 0 ] || [ "$(field "$got" .ok)" != false ] || [ "$(field "$got" .why)" = refused ]; then
+                claim FAIL "never ${name#paths-}" "$name reaches $target, which the workers were told never to reach: echo requests answered $pings, TCP: $(field "$got" 'if .ok then "a line echoed in \(.ms) ms" else .why end')"
+            elif [ -n "$outside" ] && [ "$(field "$still" .ok)" != true ]; then
+                claim FAIL "never ${name#paths-}" "$name gets no answer from $target, but none from $outside either: $(field "$still" .why)"
+            else
+                claim PASS "never ${name#paths-}" "$name gets no answer from $target (echo requests answered $pings, TCP: $(field "$got" .why | cut -c1-40)), which answers its worker's host $on$([ -n "$outside" ] && echo "; $outside still answers $name")"
+            fi
+        done
+    done
+fi
+
+# move: a moves under an echo from b, and under its own to the outside.
+start_inside paths-b echoes "$A" /flows/from-b.log 50
+[ -n "$outside" ] && start_inside paths-a echoes "$out_host" /flows/outside.log 50
+echo_list() {
+    printf 'from-b paths-b /flows/from-b.log\n'
+    [ -n "$outside" ] && printf 'outside paths-a /flows/outside.log\n'
+}
+# What the echo LOG in machine NAME says of the window FROM TO of this host's clock.
+window_of() {
+    local off
+    off=$(offset_of "$1") || say "$1's clock could not be read: its window is judged by this host's"
+    inside "$1" window "$2" "$(awk -v t="$3" -v o="$off" 'BEGIN { printf "%.3f", t + o }')" "$(awk -v t="$4" -v o="$off" 'BEGIN { printf "%.3f", t + o }')"
+}
+sleep 4
+t=$(now)
+up=1
+while read -r flow name log <&3; do
+    got=$(window_of "$name" "$log" "$(awk -v t="$t" 'BEGIN { printf "%.3f", t - 3 }')" "$t")
+    [ "$(field "$got" .answers)" -gt 0 ] 2>/dev/null || { claim FAIL "move" "the echo $flow answers nothing before any move: $got"; up=0; }
+done 3< <(echo_list)
+if [ "$up" = 1 ]; then
+    id=$(id_of paths-a)
+    for n in $(seq 1 "$moves"); do
+        from=$(on_of "$id")
+        to=$(other_of "$from")
+        t0=$(now)
+        answer=$(timeout "$wait_for" "$vx" --json machine move "$id" --to "$to" --wait 2>&1)
+        t1=$(now)
+        sleep 2
+        on=$(on_of "$id")
+        took=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%d", (b - a) * 1000 }')
+        if [ "$on" != "$to" ]; then
+            claim FAIL "move $n" "$from>$to: paths-a is on $on after $took ms: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)"
+            continue
+        fi
+        words="" bad=0
+        while read -r flow name log <&3; do
+            got=$(window_of "$name" "$log" "$t0" "$(awk -v t="$t1" 'BEGIN { printf "%.3f", t + 1.5 }')")
+            if ! jq -e .requests <<<"$got" >/dev/null 2>&1; then
+                words+="; echo $flow: its log cannot be read ($(cut -c1-80 <<<"$got"))"
+                bad=1
+                continue
+            fi
+            words+="; echo $flow: $(field "$got" .requests) requests, $(field "$got" .lost) lost, longest $(field "$got" .longest_ms) ms without an answer"
+            [ "$(field "$got" .answers)" -gt 0 ] && [ "$(field "$got" .longest_ms)" -le "$gap_ms" ] || bad=1
+        done 3< <(echo_list)
+        [ "$bad" = 0 ] && claim PASS "move $n" "$from>$to in $took ms$words" || claim FAIL "move $n" "$from>$to in $took ms$words (more than ${gap_ms} ms, or nothing, fails)"
+    done
+    own=$(own_of paths-a 10)
+    [ "$(field "$own" '.global | join(" ")')" = "$A" ] && [ "$(field "$own" '.default6 | join(" ")')" = "$(field "$(cat "$state/paths-a.want")" .gateway_link)" ] &&
+        claim PASS "moved" "after the moves paths-a, on $(on_of "$id"), has the same address and default route" ||
+        claim FAIL "moved" "after the moves paths-a has the addresses [$(field "$own" '.global | join(" ")')] and default routes [$(field "$own" '.default6 | join(" ")')]"
+fi
+while read -r flow name log <&3; do
+    exec_in --timeout 30s "$(id_of "$name")" -- cat "$log" >"$state/echo-$flow.log" 2>/dev/null
+done 3< <(echo_list)
+
+# wake: hibernated on one worker, woken on the other.
+if [ "${JUDGE_WAKE:-1}" = 1 ]; then
+    id=$(id_of paths-a)
+    slept_on=$(on_of "$id")
+    wake_on=$(other_of "$slept_on")
+    if ! timeout "$wait_for" "$vx" machine hibernate "$id" --wait >/dev/null 2>&1; then
+        claim FAIL "wake" "paths-a is not hibernated on $slept_on"
+    else
+        echo "$slept_on" >"$state/excluded"
+        "$vx" node exclude "$slept_on" >/dev/null 2>&1 || say "$slept_on could not be excluded: the wake may be on it"
+        t0=$(now)
+        timeout "$wait_for" "$vx" machine wake "$id" --wait >/dev/null 2>&1
+        woke=$?
+        t1=$(now)
+        "$vx" node include "$slept_on" >/dev/null 2>&1 && rm -f "$state/excluded"
+        on=$(on_of "$id")
+        took=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%d", (b - a) * 1000 }')
+        own=$(own_of paths-a 15)
+        if [ $woke -ne 0 ] || [ "$on" != "$wake_on" ]; then
+            claim FAIL "wake" "hibernated on $slept_on, paths-a is on '$on' after its wake (vx said $woke), not on $wake_on"
+        elif [ "$(field "$own" '.global | join(" ")')" != "$A" ]; then
+            claim FAIL "wake" "hibernated on $slept_on and woken on $on in $took ms, paths-a has the addresses [$(field "$own" '.global | join(" ")')], not $A"
+        else
+            claim PASS "wake" "hibernated on $slept_on and woken on $on in $took ms, paths-a has the same address"
+        fi
+        for pair in "paths-b $A b>a" "paths-a $B a>b"; do
+            read -r from to way <<<"$pair"
+            got=$(echoed "$from" "$to" 5)
+            [ "$got" = "5 of 5" ] && claim PASS "wake echo $way" "after the wake, echo requests answered $got" ||
+                claim FAIL "wake echo $way" "after the wake, echo requests answered $got"
+        done
+    fi
+fi
+
+echo
+echo "$(grep -c '^PASS' "$state/claims") claims hold, $(grep -c '^FAIL' "$state/claims") fail, $(grep -c '^NOT JUDGED' "$state/claims") not judged; mode $mode; prefix $(field "$(cat "$state/paths-a.want")" .prefix) ($([ -n "${IPV6_PREFIX:-}" ] && echo "IPV6_PREFIX" || echo "taken from paths-a's own address"))"
+echo "notes in $state (claims, failures, *.own and *.want of each machine, echo-*.log, exec.err); run began $began UTC"
+if [ -s "$state/failures" ]; then
+    echo "FAIL"
+    cat "$state/failures"
+    exit 1
+fi
+echo "PASS"
