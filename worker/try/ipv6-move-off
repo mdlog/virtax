@@ -1,0 +1,388 @@
+#!/bin/bash
+# A connection a machine opened to the outside, across a live move and then the loss of the worker it left, over
+# IPv4 and over IPv6 at once in the same machine, judged against a running cluster, as a caller (vx and the control
+# API; ssh to the outside hosts to run their echo servers; a command of the lab's that cuts a worker's server off,
+# and one that brings it back).
+#
+# A trial: off-mover, made on FROM, keeps two connections at once (ipv6-flows.py streams), a numbered line every
+# 20 ms on each: one over IPv4 to JUDGE_OUTSIDE and one over IPv6 to IPV6_OUTSIDE (echo servers this script starts
+# on JUDGE_OUTSIDE_SSH and IPV6_OUTSIDE_SSH for the run; one server when both are the same host and port). Once
+# each has had JUDGE_WARM (250) lines echoed, off-mover is moved live to TO. JUDGE_OFF_AFTER (2) seconds after the
+# move returned, FROM's server is cut off with the command JUDGE_POWER_OFF (not at all with --no-poweroff: a
+# control). The connections are watched JUDGE_WATCH (60) seconds more; then a new connection is tried in each
+# family, and off-mover is removed. JUDGE_POWER_ON then brings FROM back, and the trial is over once FROM is alive
+# in the cluster and a machine made on it answers.
+#
+# Per connection: lines echoed and lost, the longest silence at the move and after the cut, its last TCP state, and
+# SURVIVED (it carries lines to the end of the watch) or DIED, with when it last had a line echoed, counted from the
+# cut, and how it ended if it did. Per trial one line is appended to JUDGE_RESULTS (tab-separated; the names of its
+# columns are its first line), and `ipv6-move-off --table FILE...` prints the trials of such files and, per family,
+# how many survived, with the median and the worst silence.
+#
+# JUDGE_TRIALS (1) trials are run in a row, each with a machine of its own. Every trial moves FROM>TO and cuts FROM:
+# a lab's command cuts one server. Only when both JUDGE_POWER_OFF and JUDGE_POWER_ON hold the word {}, which is
+# then replaced by the name of the worker to cut, do the trials alternate FROM>TO and TO>FROM. The script says which.
+#
+# FAIL: a connection named in JUDGE_MUST (v6) that does not survive the cut; any connection that does not survive
+# a control; a machine not made, a connection that never carries a line, a move refused, not over in JUDGE_WAIT
+# (300) or ending elsewhere, a cut whose command fails; off-mover not running on TO and answering at the end of the
+# watch; FROM not back within JUDGE_BACK (900) seconds. What IPv4 does under the cut is said, never judged, unless
+# JUDGE_MUST names v4: the spec lets such a connection end ("keeps leaving through the old worker ... If the old
+# worker's server is rebooted in that hour, such a connection can end"). Everything the run made is removed, from
+# its own list of ids, never by a name (JUDGE_KEEP=1 keeps the last trial's machine, and brings FROM back all the
+# same).
+#
+# usage: ipv6-move-off [--no-poweroff] [FROM] [TO]     (worker-1 and worker-0 unless given)
+#        ipv6-move-off --table FILE...
+# needs: vx (or VX=...), jq, python3, ssh to JUDGE_OUTSIDE_SSH and IPV6_OUTSIDE_SSH (python3 there).
+# JUDGE_OUTSIDE (109.94.97.83:17000), JUDGE_OUTSIDE_SSH (ctl-0), IPV6_OUTSIDE ("[2001:db8::1]:17000"; no default),
+# IPV6_OUTSIDE_SSH (the host of IPV6_OUTSIDE), JUDGE_SSH_OPTIONS (words for every ssh, such as "-F FILE"),
+# JUDGE_POWER_OFF, JUDGE_POWER_ON (commands of this host's shell), JUDGE_OFF_AFTER (2), JUDGE_WATCH (60),
+# JUDGE_TRIALS (1), JUDGE_WARM (250), JUDGE_WAIT (300), JUDGE_BACK (900), JUDGE_MUST (v6), JUDGE_RESULTS (a file
+# in the run's notes), JUDGE_LABEL (trial), JUDGE_IMAGE (docker.io/library/python:3.12-alpine), JUDGE_KEEP=1.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = --table ]; then
+    shift
+    [ $# -gt 0 ] || { echo "usage: ipv6-move-off --table FILE..." >&2; exit 2; }
+    exec python3 -I "$here/ipv6-flows.py" table "$@"
+fi
+cut_it=1
+[ "${1:-}" = --no-poweroff ] && { cut_it=0; shift; }
+first_from=${1:-worker-1}
+first_to=${2:-worker-0}
+vx=${VX:-vx}
+outside4=${JUDGE_OUTSIDE:-109.94.97.83:17000}
+outside4_ssh=${JUDGE_OUTSIDE_SSH:-ctl-0}
+outside6=${IPV6_OUTSIDE:-}
+host6=${outside6%]:*}
+host6=${host6#[}
+port6=${outside6##*]:}
+outside6_ssh=${IPV6_OUTSIDE_SSH:-$host6}
+power_off=${JUDGE_POWER_OFF:-}
+power_on=${JUDGE_POWER_ON:-}
+off_after=${JUDGE_OFF_AFTER:-2}
+watch=${JUDGE_WATCH:-60}
+trials=${JUDGE_TRIALS:-1}
+warm=${JUDGE_WARM:-250}
+wait_for=${JUDGE_WAIT:-300}
+back_within=${JUDGE_BACK:-900}
+must=${JUDGE_MUST-v6}
+label=${JUDGE_LABEL:-trial}
+image=${JUDGE_IMAGE:-docker.io/library/python:3.12-alpine}
+flows=$(cat "$here/ipv6-flows.py")
+state=$(mktemp -d "${TMPDIR:-/tmp}/ipv6-move-off.XXXXXX")
+results=${JUDGE_RESULTS:-$state/results.tsv}
+began=$(date -u +%Y-%m-%dT%H:%M:%S)
+touch "$state/made" "$state/failures"
+
+say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+json() { "$vx" --json "$@"; }
+now() { date +%s.%N; }
+failed() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >>"$state/failures"; say "FAILURE: $*"; }
+on_of() { json machine get "$1" 2>/dev/null | jq -r '.on // "-"'; }
+# shellcheck disable=SC2086
+on_host() { ssh ${JUDGE_SSH_OPTIONS:-} -o BatchMode=yes -o ConnectTimeout=10 "$1" "$2"; }
+# vx machine exec with ARGS, asked again for up to 5 s while the cluster answers that it has no such machine, as
+# it may for a moment after a move. Its stdout is the last answer's; what it wrote on stderr goes to the run's notes.
+exec_in() {
+    local began answer status err
+    began=$(now)
+    err=$(mktemp "$state/exec.XXXXXX")
+    while :; do
+        answer=$("$vx" machine exec --no-terminal "$@" 2>"$err")
+        status=$?
+        if [ $status -ne 0 ] && grep -q "no such machine" "$err" && awk -v a="$began" -v b="$(now)" 'BEGIN { exit !(b - a < 5) }'; then
+            sleep 0.2
+            continue
+        fi
+        break
+    done
+    printf '%s' "$answer"
+    [ -n "$answer" ] && echo
+    cat "$err" >>"$state/exec.err"
+    rm -f "$err"
+    return $status
+}
+field() { jq -r "$2" <<<"$1" 2>/dev/null; }
+plus() { awk -v t="$1" -v o="$2" 'BEGIN { printf "%.3f", t + o }'; }
+# Machine ID's clock minus this host's, in seconds, from the tightest of three asks; nothing when it is not read.
+offset_of() {
+    local t0 t1 said best="" off=0
+    for _ in 1 2 3; do
+        t0=$(date +%s%N)
+        said=$(exec_in --timeout 10s "$1" -- python3 -S -c 'import time; print(time.time_ns())' | tail -n 1)
+        t1=$(date +%s%N)
+        [[ "$said" =~ ^[0-9]+$ ]] || continue
+        if [ -z "$best" ] || [ $((t1 - t0)) -lt "$best" ]; then
+            best=$((t1 - t0))
+            off=$((said - (t0 + t1) / 2))
+        fi
+    done
+    [ -n "$best" ] || return 1
+    awk -v o="$off" 'BEGIN { printf "%.3f", o / 1e9 }'
+}
+
+# Makes a machine NAME on worker ON running ipv6-flows.py with the remaining arguments, and waits until it answers;
+# its id is the last line of $state/made and in $state/NAME.id.
+make_machine() {
+    local name=$1 on=$2 disk made id
+    shift 2
+    disk=$(json disk copy --name "$name-disk" "$base" | jq -r '.id // empty')
+    [ -n "$disk" ] || { failed "$name: no copy of the image disk"; return 1; }
+    echo "disk $disk" >>"$state/made"
+    "$vx" disk wait "$disk" >/dev/null || { failed "$name: its disk is not ready"; return 1; }
+    made=$(json machine create --name "$name" --on "$on" --memory 1G --net "eth0=$network" \
+        --command python3 --command=-c --command "$flows" "${@/#/--command=}" "$disk" 2>&1)
+    jq -e .id <<<"$made" >/dev/null 2>&1 || { failed "$name: not made on $on: $(tr '\n' ' ' <<<"$made" | cut -c1-300)"; return 1; }
+    id=$(jq -r .id <<<"$made")
+    echo "$id" >"$state/$name.id"
+    echo "machine $id" >>"$state/made"
+    local until=$((SECONDS + 300)) is
+    until is=$(json machine get "$id") && [ "$(jq -r '.phase' <<<"$is")" = running ] && exec_in --timeout 10s "$id" -- true >/dev/null 2>&1; do
+        [ "$(jq -r '.ended // empty | tostring' <<<"$is")" = "" ] || { failed "$name: its command ended at once: $(jq -c .ended <<<"$is")"; return 1; }
+        [ $SECONDS -lt $until ] || { failed "$name: not running and answering on $on within 5 minutes"; return 1; }
+        sleep 2
+    done
+}
+
+# Removes the machine ID and its disk (the disk line just before it in $state/made), and forgets them.
+remove_machine() {
+    local id=$1 disk
+    disk=$(grep -B1 -x "machine $id" "$state/made" | awk '$1 == "disk" { print $2 }')
+    # A stop waits as long as the machine's worker does not answer: no longer than a minute here.
+    timeout 60 "$vx" machine stop "$id" --force --wait >/dev/null 2>&1
+    "$vx" machine remove "$id" >/dev/null 2>&1 || say "not removed: machine $id"
+    # A disk that is not removed now stays in the list, for the end of the run.
+    local gone=""
+    for _ in 1 2 3 4 5 6; do
+        [ -z "$disk" ] || "$vx" disk remove "$disk" >/dev/null 2>&1 && { gone=$disk; break; }
+        sleep 2
+    done
+    grep -v -x -e "machine $id" -e "disk $gone" "$state/made" >"$state/made.left"
+    mv "$state/made.left" "$state/made"
+}
+
+# Runs the lab's command WHAT (off or on) for WORKER, {} in it standing for the worker's name; its words go to FILE.
+power() {
+    local command=$1 worker=$2 file=$3
+    bash -c "${command//\{\}/$worker}" >"$file" 2>&1
+}
+
+# Waits until WORKER is alive in the cluster and a machine made on it answers; that machine is removed.
+back() {
+    local worker=$1 until=$((SECONDS + back_within)) began=$SECONDS health=""
+    while [ $SECONDS -lt $until ]; do
+        health=$(json node get "$worker" 2>/dev/null | jq -r '.health // empty' 2>/dev/null)
+        [ "$health" = alive ] && break
+        sleep 3
+    done
+    [ "$health" = alive ] || { failed "$worker is '${health:-not read}' in the cluster $back_within s after it was brought back"; return 1; }
+    while [ $SECONDS -lt $until ]; do
+        if make_machine off-probe "$worker" serve 7000 2>/dev/null; then
+            remove_machine "$(cat "$state/off-probe.id")"
+            # A probe that failed before this one wrote failures of its own: they were tries, not the run's.
+            grep -v "off-probe" "$state/failures" >"$state/failures.left"
+            mv "$state/failures.left" "$state/failures"
+            say "$worker is alive again and a machine made on it answered, $((SECONDS - began)) s after it was brought back"
+            return 0
+        fi
+        # What the try left: its machine if it was made, or its disk alone.
+        if [ -s "$state/off-probe.id" ]; then
+            remove_machine "$(cat "$state/off-probe.id")"
+        elif [ "$(tail -n 1 "$state/made" | cut -d' ' -f1)" = disk ]; then
+            "$vx" disk remove "$(tail -n 1 "$state/made" | cut -d' ' -f2)" >/dev/null 2>&1
+            sed -i '$d' "$state/made"
+        fi
+        rm -f "$state/off-probe.id"
+        sleep 5
+    done
+    failed "$worker takes no machine $back_within s after it was brought back"
+    return 1
+}
+
+# One trial N from FROM to TO: its line in $results, and what it found on stdout.
+trial() {
+    local n=$1 from=$2 to=$3 id off0 off1 m0 m1 cut end on alive answer took health row="" bad=0 how
+    how=$([ "$cut_it" = 1 ] && echo off || echo control)
+    say "trial $n ($how): off-mover on $from, to be moved to $to"
+    make_machine off-mover "$from" streams /flows "${outside4%:*}" "${outside4##*:}" "$host6" "$port6" || return 1
+    id=$(cat "$state/off-mover.id")
+    local until=$((SECONDS + 60)) lines=""
+    while :; do
+        lines=$(exec_in --timeout 10s "$id" -- sh -c 'echo "$(grep -c ^E /flows/v4.log 2>/dev/null) $(grep -c ^E /flows/v6.log 2>/dev/null)"' | tail -n 1)
+        [ "$(awk -v w="$warm" '{ print ($1 >= w && $2 >= w) ? "up" : "not" }' <<<"$lines")" = up ] && break
+        [ $SECONDS -lt $until ] || break
+        sleep 1
+    done
+    if [ "$(awk -v w="$warm" '{ print ($1 >= w && $2 >= w) ? "up" : "not" }' <<<"$lines")" != up ]; then
+        failed "trial $n: the connections are not both up within 60 s (lines echoed over IPv4 and IPv6: ${lines:-not read}); nothing is moved"
+        exec_in --timeout 10s "$id" -- sh -c 'head -n 3 /flows/v4.log /flows/v6.log' >"$state/trial-$n.not-up" 2>&1
+        remove_machine "$id"
+        return 1
+    fi
+    local saw own
+    saw=$(exec_in --timeout 20s "$id" -- python3 -c "$flows" who "$host6" "$port6" | tail -n 1)
+    own=$([ "$(field "$saw" .saw)" = "$(field "$saw" .here)" ] && echo "its own address $(field "$saw" .saw)" || echo "$(field "$saw" .saw), not its own $(field "$saw" .here)")
+    off0=$(offset_of "$id") || { say "trial $n: off-mover's clock is not read: the window of its move is this host's"; off0=0; }
+
+    m0=$(now)
+    answer=$(timeout "$wait_for" "$vx" --json machine move "$id" --to "$to" --wait 2>&1)
+    m1=$(now)
+    took=$(awk -v a="$m0" -v b="$m1" 'BEGIN { printf "%d", (b - a) * 1000 }')
+    on=$(on_of "$id")
+    if [ "$on" != "$to" ]; then
+        failed "trial $n: the move $from>$to is not done after $took ms, off-mover is on $on: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)"
+        remove_machine "$id"
+        return 1
+    fi
+    sleep "$(awk -v a="$m1" -v b="$(now)" -v w="$off_after" 'BEGIN { d = w - (b - a); print (d > 0) ? d : 0 }')"
+    cut=$(now)
+    if [ "$cut_it" = 1 ]; then
+        echo "$from" >"$state/cut"
+        (power "$power_off" "$from" "$state/trial-$n.power-off"; echo $? >"$state/trial-$n.power-off.status") &
+        say "trial $n: moved in $took ms; $from is cut off $(awk -v a="$m1" -v b="$cut" 'BEGIN { printf "%.2f", b - a }') s after the move returned"
+    else
+        say "trial $n: moved in $took ms; a control, $from is left as it is"
+    fi
+    sleep "$watch"
+    end=$(now)
+    on=$(on_of "$id")
+    alive=$(exec_in --timeout 20s "$id" -- echo answers 2>/dev/null | tail -n 1)
+    health=$(json node get "$from" 2>/dev/null | jq -r '.health // empty' 2>/dev/null)
+    off1=$(offset_of "$id") || off1=$off0
+    for family in v4 v6; do
+        exec_in --timeout 60s "$id" -- cat "/flows/$family.log" >"$state/trial-$n.$family.log" 2>/dev/null
+    done
+    local new4 new6
+    new4=$(exec_in --timeout 20s "$id" -- python3 -c "$flows" once "${outside4%:*}" "${outside4##*:}" | tail -n 1)
+    new6=$(exec_in --timeout 20s "$id" -- python3 -c "$flows" once "$host6" "$port6" | tail -n 1)
+    [ "${JUDGE_KEEP:-0}" = 1 ] && [ "$n" = "$trials" ] || remove_machine "$id"
+
+    local machine="running on $on and answering"
+    if [ "$on" != "$to" ] || [ "$alive" != answers ]; then
+        machine="on '$on', exec says '${alive:-nothing}'"
+        failed "trial $n: at the end of the watch off-mover is $machine, not running on $to and answering"
+        bad=1
+    fi
+    if [ "$cut_it" = 1 ]; then
+        wait
+        [ "$(cat "$state/trial-$n.power-off.status" 2>/dev/null)" = 0 ] ||
+            { failed "trial $n: the command that cuts $from off failed: $(tr '\n' ' ' <"$state/trial-$n.power-off" | cut -c1-200)"; bad=1; }
+    fi
+    echo "trial $n $from>$to, $([ "$cut_it" = 1 ] && echo "$from cut off $off_after s after the move returned" || echo "a control: $from left as it is"); moved in $took ms; off-mover $machine; $from is '${health:-not read}' in the cluster at the end; clock offsets $off0 and $off1 s"
+    row=$(printf '%s\t%s\t%s>%s\t%s\t%s\t%s\t%s\t%s' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$label-$n" "$from" "$to" "$how" "$took" "$off_after" "$watch" "$machine")
+    local judged new verdict name target
+    for family in v4 v6; do
+        name=$([ "$family" = v4 ] && echo IPv4 || echo IPv6)
+        target=$([ "$family" = v4 ] && echo "$outside4" || echo "$outside6")
+        new=$([ "$family" = v4 ] && echo "$new4" || echo "$new6")
+        judged=$(python3 -I "$here/ipv6-flows.py" stream "$state/trial-$n.$family.log" "$(plus "$m0" "$off0")" "$(plus "$m1" "$off1")" "$(plus "$cut" "$off1")" "$(plus "$end" "$off1")" 2>>"$state/exec.err")
+        if [ ! -s "$state/trial-$n.$family.log" ] || ! jq -e .verdict <<<"$judged" >/dev/null 2>&1; then
+            failed "trial $n: the $name connection's log is not read from off-mover: nothing is known of it"
+            echo "  $name to $target: UNREAD, off-mover gave no log of it"
+            row+=$(printf '\t%s\t-\t-\t-\t-\t-\t-\t-' UNREAD)
+            bad=1
+            continue
+        fi
+        verdict=$(field "$judged" .verdict)
+        echo "  $name to $target: $verdict$(field "$judged" 'if .died_s != null then ", its last line echoed \(.died_s) s from the cut (\(.ended))" else "" end'); $(field "$judged" .echoed) lines echoed, $(field "$judged" .lost) lost; longest silence at the move $(field "$judged" .silence_move_ms) ms, after the cut $(field "$judged" .silence_cut_ms) ms; TCP at the end: $(field "$judged" '.tcp | if . == "" then "not read" else . end'); a new connection: $(field "${new:-null}" 'if . == null then "not tried, off-mover does not answer" elif .ok then "echoed in \(.ms) ms" else "FAILED (\(.why))" end')$([ "$family" = v6 ] && echo "; the outside saw $own")"
+        row+=$(printf '\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$verdict" "$(field "$judged" .echoed)" "$(field "$judged" .lost)" "$(field "$judged" .silence_move_ms)" \
+            "$(field "$judged" .silence_cut_ms)" "$(field "$judged" '.died_s // "-"')" "$(field "${new:-null}" 'if . == null then "-" elif .ok then .ms else "failed" end')" "$(field "$judged" '.tcp | if . == "" then "-" else . end')")
+        if [ "$verdict" != SURVIVED ] && { [ "$cut_it" = 0 ] || [[ " $must " == *" $family "* ]]; }; then
+            failed "trial $n: the $name connection $verdict $([ "$cut_it" = 1 ] && echo "after $from was cut off" || echo "in a control, with no worker cut off"): $(field "$judged" .ended)"
+            bad=1
+        fi
+    done
+    [ -s "$results" ] || printf '#when\tlabel\tway\tcut\tmove_ms\toff_after_s\twatch_s\tmachine\tv4\tv4_echoed\tv4_lost\tv4_silence_move_ms\tv4_silence_cut_ms\tv4_died_s\tv4_new_ms\tv4_tcp\tv6\tv6_echoed\tv6_lost\tv6_silence_move_ms\tv6_silence_cut_ms\tv6_died_s\tv6_new_ms\tv6_tcp\tv6_outside_saw\tnotes\n' >>"$results"
+    printf '%s\t%s\t%s\n' "$row" "$own" "$state" >>"$results"
+
+    if [ "$cut_it" = 1 ]; then
+        say "trial $n: bringing $from back"
+        power "$power_on" "$from" "$state/trial-$n.power-on" ||
+            say "trial $n: the command that brings $from back ended with a failure: $(tail -n 2 "$state/trial-$n.power-on" | tr '\n' ' ' | cut -c1-200)"
+        rm -f "$state/cut"
+        back "$from" || bad=1
+    fi
+    return $bad
+}
+
+cleanup() {
+    for server in outside4 outside6; do
+        [ -e "$state/$server.pid" ] && on_host "$(cat "$state/$server.host")" "kill $(cat "$state/$server.pid"); rm -f /tmp/ipv6-move-off-flows.py" >/dev/null 2>&1
+    done
+    # A run that ends between a cut and its end leaves no worker cut off.
+    if [ -e "$state/cut" ]; then
+        wait
+        say "the run ends with $(cat "$state/cut") cut off: bringing it back"
+        power "$power_on" "$(cat "$state/cut")" "$state/power-on.at-the-end" || say "NOT BROUGHT BACK: $(cat "$state/cut")"
+    fi
+    [ "${JUDGE_KEEP:-0}" = 1 ] && { say "kept: $(tr '\n' ' ' <"$state/made")"; return; }
+    while read -r id <&3; do
+        timeout 60 "$vx" machine stop "$id" --force --wait >/dev/null 2>&1
+        "$vx" machine remove "$id" >/dev/null 2>&1 || say "not removed: machine $id"
+    done 3< <(awk '$1 == "machine" { print $2 }' "$state/made")
+    grep -q '^disk ' "$state/made" && sleep 3
+    while read -r id <&3; do "$vx" disk remove "$id" >/dev/null 2>&1; done 3< <(awk '$1 == "disk" { print $2 }' "$state/made")
+    [ -n "${base:-}" ] && "$vx" disk remove "$base" >/dev/null 2>&1
+    [ -n "${network:-}" ] && for _ in 1 2 3 4 5 6; do "$vx" network remove "$network" >/dev/null 2>&1 && break; sleep 5; done
+}
+
+. "$here/alone.sh"
+alone_or_refuse ipv6-move-off "$vx" --json machine list
+[ "$first_from" != "$first_to" ] || { say "FROM and TO are the same worker: $first_from"; exit 2; }
+[ "$host6" != "$outside6" ] && [[ "$port6" =~ ^[0-9]+$ ]] || { say "IPV6_OUTSIDE is \"[ADDRESS]:PORT\" and has no default: '$outside6'"; exit 2; }
+if [ "$cut_it" = 1 ]; then
+    [ -n "$power_off" ] && [ -n "$power_on" ] ||
+        { say "JUDGE_POWER_OFF and JUDGE_POWER_ON are the lab's commands that cut a worker's server off and bring it back: give both, or --no-poweroff for a control"; exit 2; }
+fi
+alternate=0
+[[ "$power_off" == *"{}"* ]] && [[ "$power_on" == *"{}"* ]] && alternate=1
+if [ "$trials" = 1 ]; then
+    say "one trial, $first_from>$first_to$([ "$cut_it" = 1 ] && echo " with $first_from cut off" || echo ", a control")"
+elif [ "$cut_it" = 0 ] || [ "$alternate" = 1 ]; then
+    say "$trials trials, alternating $first_from>$first_to and $first_to>$first_from"
+    alternate=1
+else
+    say "$trials trials, every one $first_from>$first_to with $first_from cut off: JUDGE_POWER_OFF and JUDGE_POWER_ON name one server (no {} in them), so the direction never alternates"
+fi
+trap cleanup EXIT
+
+# The echo servers: one for each family, or one for both when they are the same host and port.
+serve_on() {
+    local server=$1 host=$2 port=$3
+    on_host "$host" 'command -v python3' >/dev/null 2>&1 || { say "cannot run an echo server on $host"; exit 2; }
+    echo "$host" >"$state/$server.host"
+    printf '%s' "$flows" | on_host "$host" "cat > /tmp/ipv6-move-off-flows.py && (setsid python3 -I /tmp/ipv6-move-off-flows.py serve $port >/dev/null 2>&1 & echo \$!)" >"$state/$server.pid"
+}
+serve_on outside6 "$outside6_ssh" "$port6"
+[ "$outside4_ssh" = "$outside6_ssh" ] && [ "${outside4##*:}" = "$port6" ] || serve_on outside4 "$outside4_ssh" "${outside4##*:}"
+sleep 1
+
+network=$(json network create --name off-net | jq -r '.id // empty')
+[ -n "$network" ] || { say "the network off-net is not made"; exit 2; }
+base=$(json disk from-image "$image" --name off-image | jq -r '.id // empty')
+[ -n "$base" ] || { say "the image disk is not made"; exit 2; }
+"$vx" disk wait "$base" >/dev/null || { say "the image disk is not ready"; exit 2; }
+
+from=$first_from
+to=$first_to
+for n in $(seq 1 "$trials"); do
+    trial "$n" "$from" "$to"
+    if [ "$alternate" = 1 ]; then
+        swap=$from
+        from=$to
+        to=$swap
+    fi
+done
+
+echo
+[ -s "$results" ] && python3 -I "$here/ipv6-flows.py" table "$results"
+echo "results in $results; notes in $state (trial-N.v4.log and .v6.log as the machine wrote them, trial-N.power-off and .power-on, failures, exec.err); run began $began UTC"
+if [ -s "$state/failures" ]; then
+    echo "FAIL"
+    cat "$state/failures"
+    exit 1
+fi
+echo "PASS"

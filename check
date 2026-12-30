@@ -141,6 +141,7 @@ test -z "$(gofmt -l worker/images)"
 worker/try/rollout-module-test
 worker/try/leftover-layers-test
 worker/try/fork-flows-test
+worker/try/ipv6-flows-test
 worker/try/rollout-record-test
 worker/try/rollout-replay-test
 worker/try/rollout-control-record-test
