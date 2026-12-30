@@ -48,7 +48,8 @@ fn decide(ctx: &TcContext, config: &Config, config6: &Config6) -> Decision {
             kind::ROUTER_SOLICITATION => {
                 return ndp::asked(ctx, frame, config, config6, own, ifindex);
             }
-            kind::ROUTER_ADVERTISEMENT | kind::NEIGHBOUR_ADVERTISEMENT | kind::REDIRECT => {
+            kind::NEIGHBOUR_ADVERTISEMENT => return ndp::advertised(frame, config, own),
+            kind::ROUTER_ADVERTISEMENT | kind::REDIRECT => {
                 return Decision::Drop(Reason::Neighbours);
             }
             _ => {}

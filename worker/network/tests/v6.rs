@@ -14,8 +14,8 @@ use tempfile::TempDir;
 use virtax_network_maps::v6::{self, Address6, Prefix, kind};
 use virtax_network_maps::{
     Address, Block, Config, Config6, Egress, Hardware, Host, MOST_NAME_SERVERS, MOST_RULES, Net,
-    Rule, Tap, Trace, flags, flags6, hardware, host, names, place, protocol, reason, verdict,
-    wrapped,
+    Rule, Scoped, Tap, Trace, flags, flags6, hardware, host, names, place, protocol, reason,
+    verdict, wrapped,
 };
 
 // The TC actions of linux/pkt_cls.h, and TCX_NEXT of linux/bpf.h: on to the next program of the hook.
@@ -791,6 +791,70 @@ impl Asking {
     }
 }
 
+/// A neighbour advertisement as a machine sends it when the worker asks it,
+/// from the gateway's link-local address, whose an address is.
+#[derive(Clone, Copy)]
+struct Advertisement {
+    by: Hardware,
+    source: Address6,
+    destination: Address6,
+    target: Address6,
+    /// Whether it is a router's, was asked for and overrides what was known.
+    flags: u8,
+    hop_limit: u8,
+    code: u8,
+    /// Whether it names the hardware address the target is at in an option,
+    /// which an answer to what was asked of the machine alone may leave out.
+    option: bool,
+}
+
+impl Advertisement {
+    fn of(source: Address6, target: Address6) -> Self {
+        Self {
+            by: hardware(SENDER),
+            source,
+            destination: v6::link_local(GATEWAY),
+            target,
+            flags: 0x60,
+            hop_limit: v6::NEIGHBOURS_HOP_LIMIT,
+            code: 0,
+            option: true,
+        }
+    }
+
+    fn frame(&self) -> Vec<u8> {
+        let mut rest = vec![self.flags, 0, 0, 0];
+        rest.extend_from_slice(&self.target);
+        if self.option {
+            rest.extend_from_slice(&[2, 1]);
+            rest.extend_from_slice(&self.by);
+        }
+        let message = icmp6(
+            &self.source,
+            &self.destination,
+            kind::NEIGHBOUR_ADVERTISEMENT,
+            self.code,
+            &rest,
+        );
+        let to = match v6::is_multicast(&self.destination) {
+            true => [0x33, 0x33, 0, 0, 0, 1],
+            false => hardware(GATEWAY),
+        };
+        frame(
+            to,
+            self.by,
+            ETHERNET_IPV6,
+            &ipv6(
+                self.source,
+                self.destination,
+                v6::ICMP6,
+                self.hop_limit,
+                &message,
+            ),
+        )
+    }
+}
+
 fn dropped(run: &Run, why: u32) {
     assert_eq!(run.action, DROPPED);
     assert_eq!(run.trace.action, DROPPED as u32);
@@ -1035,6 +1099,227 @@ fn a_router_is_asked_for_only_from_the_machines_own_link_local_address() {
 
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machine_that_answers_the_workers_question_is_noted_as_one_that_asked() {
+    let mut kernel = Kernel::new();
+    let own = v6::link_local(SENDER);
+    let answer = Advertisement::of(own, own);
+    let mut last = 0;
+    for answer in [
+        answer,
+        // Without the option, as the answer to what was asked of it alone.
+        Advertisement {
+            option: false,
+            ..answer
+        },
+        // One that does not say it overrides what was known, and one from a
+        // machine that routes for others within itself.
+        Advertisement {
+            flags: 0x40,
+            ..answer
+        },
+        Advertisement {
+            flags: 0xe0,
+            ..answer
+        },
+    ] {
+        let sent = answer.frame();
+        let run = kernel.sent_by_the_machine(&sent);
+        // Noted, and carried on to nobody.
+        dropped(&run, reason::NEIGHBOURS);
+        assert_eq!(run.packet, sent, "a frame dropped is not rewritten");
+        let noted = kernel.asked(SENDER).expect("the sender answered");
+        assert!(noted > last);
+        last = noted;
+    }
+    assert_eq!(kernel.asked(NEIGHBOUR), None);
+    // Answering the worker is no traffic of the machine's.
+    assert_eq!(kernel.seen(SENDER), None);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn the_answer_a_linux_guest_gives_notes_the_machine() {
+    let mut kernel = Kernel::new();
+    // What a guest on Linux 7.0 at 10.64.0.2 answered the gateway asking it
+    // alone, byte for byte after the IPv6 header: asked for, overriding
+    // nothing, and without the option that names its hardware address.
+    let message = [
+        0x88, 0x00, 0x20, 0x65, 0x40, 0x00, 0x00, 0x00, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x0a, 0xff, 0xfe, 0x40, 0x00, 0x02,
+    ];
+    let own = address("fe80::aff:fe40:2");
+    assert_eq!(own, v6::link_local(SENDER));
+    let sent = frame(
+        hardware(GATEWAY),
+        hardware(SENDER),
+        ETHERNET_IPV6,
+        &ipv6(
+            own,
+            address("fe80::aff:fe40:1"),
+            v6::ICMP6,
+            v6::NEIGHBOURS_HOP_LIMIT,
+            &message,
+        ),
+    );
+    assert_eq!(sent.len(), ETHERNET + 40 + 24);
+    assert!(checksum_holds(&sent));
+    assert_eq!(
+        sent,
+        Advertisement {
+            flags: 0x40,
+            option: false,
+            ..Advertisement::of(own, own)
+        }
+        .frame()
+    );
+    let run = kernel.sent_by_the_machine(&sent);
+    dropped(&run, reason::NEIGHBOURS);
+    assert_eq!(run.packet, sent, "a frame dropped is not rewritten");
+    assert!(kernel.asked(SENDER).is_some(), "the sender answered");
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn only_an_answer_for_the_machines_own_link_local_address_from_it_notes_the_machine() {
+    let mut kernel = Kernel::new();
+    let own = v6::link_local(SENDER);
+    let answer = Advertisement::of(own, own);
+    for (advertisement, why) in [
+        // For another address: a neighbour's, the gateway's, its own global
+        // one, and the link-local address a guest makes of a random
+        // identifier.
+        (
+            Advertisement::of(own, v6::link_local(NEIGHBOUR)),
+            reason::NEIGHBOURS,
+        ),
+        (
+            Advertisement::of(own, v6::link_local(GATEWAY)),
+            reason::NEIGHBOURS,
+        ),
+        (Advertisement::of(own, global(SENDER)), reason::NEIGHBOURS),
+        (
+            Advertisement::of(own, address("fe80::1c2f:8a11:9d0e:77aa")),
+            reason::NEIGHBOURS,
+        ),
+        // To another than the gateway that asked: unasked to every node of
+        // the link, as a machine says its address is now at another hardware
+        // address, to a neighbour, and to the gateway's other address.
+        (
+            Advertisement {
+                destination: v6::ALL_NODES,
+                flags: 0x20,
+                ..answer
+            },
+            reason::NEIGHBOURS,
+        ),
+        (
+            Advertisement {
+                destination: v6::link_local(NEIGHBOUR),
+                ..answer
+            },
+            reason::NEIGHBOURS,
+        ),
+        (
+            Advertisement {
+                destination: global(GATEWAY),
+                ..answer
+            },
+            reason::NEIGHBOURS,
+        ),
+        // From another address, whatever it is for.
+        (Advertisement::of(global(SENDER), own), reason::NEIGHBOURS),
+        (
+            Advertisement::of(v6::link_local(NEIGHBOUR), own),
+            reason::NEIGHBOURS,
+        ),
+        (
+            Advertisement::of(v6::link_local(NEIGHBOUR), v6::link_local(NEIGHBOUR)),
+            reason::NEIGHBOURS,
+        ),
+        (
+            Advertisement::of(v6::link_local(GATEWAY), own),
+            reason::NEIGHBOURS,
+        ),
+        (Advertisement::of(v6::UNSPECIFIED, own), reason::NEIGHBOURS),
+        // One that crossed a router, and one that is no advertisement any
+        // neighbour takes.
+        (
+            Advertisement {
+                hop_limit: 254,
+                ..answer
+            },
+            reason::NEIGHBOURS,
+        ),
+        (Advertisement { code: 1, ..answer }, reason::NEIGHBOURS),
+        // From another device's hardware address.
+        (
+            Advertisement {
+                by: hardware(NEIGHBOUR),
+                ..answer
+            },
+            reason::SPOOFED,
+        ),
+    ] {
+        let sent = advertisement.frame();
+        let run = kernel.sent_by_the_machine(&sent);
+        dropped(&run, why);
+        assert_eq!(run.packet, sent, "a frame dropped is not rewritten");
+        assert_eq!(kernel.asked(SENDER), None);
+    }
+    // One cut before the end of the address it is for, and one whose header
+    // says it carries less than that.
+    let whole = Advertisement {
+        option: false,
+        ..answer
+    }
+    .frame();
+    dropped(
+        &kernel.sent_by_the_machine(&whole[..whole.len() - 1]),
+        reason::NEIGHBOURS,
+    );
+    let mut less = whole.clone();
+    less[ETHERNET + 4..ETHERNET + 6].copy_from_slice(&23u16.to_be_bytes());
+    dropped(&kernel.sent_by_the_machine(&less), reason::NEIGHBOURS);
+    assert_eq!(kernel.asked(SENDER), None);
+    assert_eq!(kernel.asked(NEIGHBOUR), None);
+    // The whole of it is what notes.
+    dropped(&kernel.sent_by_the_machine(&whole), reason::NEIGHBOURS);
+    assert!(kernel.asked(SENDER).is_some());
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_net_of_a_connected_network_that_answers_is_not_noted() {
+    let mut kernel = Kernel::new();
+    // The sender's tap is a net's of a connected network: the cluster's own
+    // nets know nothing of it, and it has no address under the prefix.
+    kernel
+        .hash::<u32, Tap>(names::TAPS)
+        .remove(&LOOPBACK)
+        .expect("the tap was the cluster's");
+    kernel
+        .hash::<u32, Scoped>(names::SCOPED_TAPS)
+        .insert(
+            &LOOPBACK,
+            &Scoped {
+                vni: 7,
+                address: SENDER,
+            },
+            0,
+        )
+        .expect("tap");
+    let own = v6::link_local(SENDER);
+    let sent = Advertisement::of(own, own).frame();
+    dropped(&kernel.sent_by_the_machine(&sent), reason::NO_TAP);
+    dropped(
+        &kernel.sent_by_the_machine(&Asking::from(own).frame()),
+        reason::NO_TAP,
+    );
+    assert_eq!(kernel.asked(SENDER), None);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn the_gateway_answers_for_its_own_link_local_address() {
     let mut kernel = Kernel::new();
     let gateway = v6::link_local(GATEWAY);
@@ -1236,6 +1521,8 @@ fn a_machine_is_no_router_and_speaks_for_no_neighbour() {
             dropped(&kernel.sent_by_the_machine(&sent), reason::NEIGHBOURS);
         }
     }
+    // None of it is the machine's answer for its own link-local address.
+    assert_eq!(kernel.asked(SENDER), None);
 }
 
 #[test]
