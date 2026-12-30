@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod v6;
+
 pub const GENEVE_PORT: u16 = 6082;
 
 /// Where a fabric's tunnel endpoints take what is wrapped for a routed
@@ -408,6 +410,31 @@ pub struct Config {
     pub name_servers: [Address; MOST_NAME_SERVERS],
 }
 
+/// What the programs that carry IPv6 are told, in a map of its own: a cluster
+/// given no prefix has none of them attached, and its [`Config`] is as it
+/// was.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config6 {
+    /// The cluster's prefix: a machine's address is it and the interface
+    /// identifier of [`v6::identifier`].
+    pub prefix: v6::Prefix,
+    /// The card what machines send to the outside leaves by, as the kernel
+    /// numbers it: what the host would send another way is dropped. Zero
+    /// when the worker has none, and then nothing leaves.
+    pub outside: u32,
+    pub flags: u32,
+    /// The answer to a machine that asks for a router, after the Ethernet
+    /// header: [`v6::router_advertisement`], made once by the worker.
+    pub advertisement: [u8; v6::ROUTER_ADVERTISEMENT],
+}
+
+pub mod flags6 {
+    /// Machines have IPv6. Clear, as in a map just made, every program that
+    /// carries IPv6 passes each frame on to the next program, which drops it.
+    pub const ON: u32 = 1;
+}
+
 pub mod flags {
     pub const TRACE: u8 = 1;
     /// The programs are an ingress node's of a single node, whose machines'
@@ -417,6 +444,9 @@ pub mod flags {
 }
 
 pub mod names {
+    /// On a worker: the one [`Config6`](super::Config6), all zero while
+    /// machines have no IPv6.
+    pub const CONFIG6: &str = "VIRTAX_CONFIG6";
     pub const SINGLE_NODE_CONFIG: &str = "VIRTAX_SINGLE_NODE_CONFIG";
     pub const SINGLE_NODE_PORTS: &str = "VIRTAX_SINGLE_NODE_PORTS";
     pub const NETS: &str = "VIRTAX_NETS";
@@ -616,6 +646,19 @@ pub mod reason {
     /// bearing a machine's address at a worker off a single node: no
     /// machine's, whatever a from says.
     pub const MACHINES_ADDRESS_FROM_OUTSIDE: u32 = 33;
+    /// Neighbour discovery a machine has no business sending or that asks
+    /// what the worker does not answer: an advertisement, a redirect, a
+    /// solicitation with a hop limit below 255, from the unspecified address
+    /// or for an address the gateway does not stand for; and every other
+    /// multicast packet over IPv6.
+    pub const NEIGHBOURS: u32 = 34;
+    /// An IPv6 packet from a machine to another whose hop limit ran out.
+    pub const HOP_LIMIT: u32 = 35;
+    /// An IPv6 packet from a machine for the outside that the host would
+    /// not send out by the outside card through a router: the worker has no
+    /// such card, the host no such route, or the destination is a neighbour
+    /// of the card's own, where the cluster's nodes are.
+    pub const NO_WAY_OUT: u32 = 36;
     /// How many reasons the drops' counts have room for.
     pub const MOST: u32 = 40;
 
@@ -666,6 +709,9 @@ pub mod reason {
             MACHINES_ADDRESS_FROM_OUTSIDE => "a-machines-address-from-outside",
             HANDED_ACROSS => "handed-across",
             NOT_HANDED_ACROSS => "not-handed-across",
+            NEIGHBOURS => "neighbour-discovery",
+            HOP_LIMIT => "hop-limit",
+            NO_WAY_OUT => "no-way-out-over-ipv6",
             _ => "other",
         }
     }
@@ -686,7 +732,7 @@ pub struct Trace {
 #[cfg(feature = "user")]
 mod user {
     use super::{
-        Back, Blocks, Config, Egress, Fabric, FlowKey, Host, Left, Net, Pointed, PortKey, Public,
+        Back, Blocks, Config, Config6, Egress, Fabric, FlowKey, Host, Left, Net, Pointed, PortKey, Public,
         Published, Range, Scoped, SingleNodeConfig, Tap, Through, Trace,
     };
 
@@ -716,6 +762,7 @@ mod user {
         Scoped,
         Fabric,
         Range,
-        SingleNodeConfig
+        SingleNodeConfig,
+        Config6
     );
 }
