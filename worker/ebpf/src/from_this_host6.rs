@@ -1,6 +1,7 @@
 //! What the host sends a machine over IPv6, decided where it leaves the
 //! worker's device: the worker's own packets, and what the host routes to a
-//! machine from the outside.
+//! machine from the outside. Over IPv6 the host reaches the machines on its
+//! own worker, and no other.
 
 use aya_ebpf::programs::TcContext;
 use virtax_network_maps::v6;
@@ -39,5 +40,14 @@ fn decide(ctx: &TcContext, config: &Config, config6: &Config6) -> Decision {
     let Some(net) = maps::net(to) else {
         return Decision::Drop(Reason::NoRoute);
     };
+    // A packet from outside for a machine arrives at the worker the machine
+    // is on, and an answer comes back to the worker that translated what
+    // the machine sent. A worker takes from the tunnel only what a machine
+    // sent a machine, so what was wrapped here for a machine elsewhere
+    // would be dropped where it arrived: it is dropped here, where the
+    // count says so on the host that sent it.
+    if deliver::here(&net).is_none() {
+        return Decision::Drop(Reason::NoRoute);
+    }
     deliver::to_net(frame, config, &net, scope::CLUSTER, to, wrapped::NORMAL)
 }

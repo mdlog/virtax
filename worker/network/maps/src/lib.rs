@@ -739,8 +739,8 @@ pub struct Trace {
 #[cfg(feature = "user")]
 mod user {
     use super::{
-        Back, Blocks, Config, Config6, Egress, Fabric, FlowKey, Host, Left, Net, Pointed, PortKey, Public,
-        Published, Range, Scoped, SingleNodeConfig, Tap, Through, Trace,
+        Back, Blocks, Config, Config6, Egress, Fabric, FlowKey, Host, Left, Net, Pointed, PortKey,
+        Public, Published, Range, Scoped, SingleNodeConfig, Tap, Through, Trace,
     };
 
     macro_rules! pod {

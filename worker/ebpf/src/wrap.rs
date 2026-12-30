@@ -136,6 +136,27 @@ pub fn unwrapped(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Option<W
     Some(wrapping)
 }
 
+/// Who wrapped the packet and as what kind: the worker's address on the
+/// underlay and the kind, for a program that takes nothing an ingress node
+/// carried, and so reads no option.
+// Not `unwrapped` called a second time: with two callers it is compiled into the program over IPv4 another way, and that program stays, instruction for instruction, the one each kernel's verifier is known to take.
+pub fn wrapper(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Option<(Address, u32)> {
+    if config.flags & flags::TRACE != 0 {
+        return Some((traced[0].to_be_bytes(), traced[1]));
+    }
+    // SAFETY: bpf_tunnel_key is plain integers, for which zero is a valid value.
+    let mut key: bpf_tunnel_key = unsafe { core::mem::zeroed() };
+    // SAFETY: the context is the program's own skb, and the key is a live stack value of the size given.
+    let got =
+        unsafe { bpf_skb_get_tunnel_key(ctx.as_ptr().cast::<__sk_buff>(), &raw mut key, KEY, 0) };
+    if got < 0 {
+        return None;
+    }
+    // SAFETY: the helper fills remote_ipv4 for a tunnel over IPv4, the only kind virtax makes.
+    let remote = unsafe { key.__bindgen_anon_1.remote_ipv4 };
+    Some((remote.to_be_bytes(), key.tunnel_id))
+}
+
 /// What the packet's Geneve option says, when it carries one option this
 /// program knows and nothing else: the ingress node it came through, or the
 /// public port its answers leave under.
