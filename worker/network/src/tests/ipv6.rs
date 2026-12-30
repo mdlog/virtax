@@ -518,7 +518,7 @@ fn the_table_for_ipv6_on_the_cards_link_translates_nothing_and_lets_the_outside_
     let rules = format!(
         "{to_machines} ct state established,related accept\n\
          {to_machines} icmpv6 type packet-too-big accept\n\
-         {to_machines} tcp flags & (syn | ack) != syn accept\n\
+         {to_machines} tcp flags & (ack | rst) != 0 accept\n\
          {to_machines} ip6 daddr . meta l4proto . th dport @published accept\n\
          {to_machines} counter drop\n"
     );
@@ -581,7 +581,7 @@ fn the_table_for_ipv6_on_the_cards_link_is_held_only_with_the_ports_it_was_writt
              \tchain forward {{\n\t\ttype filter hook forward priority 0; policy accept;\n\
              \t\toifname \"virtax-net0\" ct state 0x2,0x4 accept\n\
              \t\toifname \"virtax-net0\" icmpv6 type 2 accept\n\
-             \t\toifname \"virtax-net0\" tcp flags != 0x2 / 0x2,0x10 accept\n\
+             \t\toifname \"virtax-net0\" tcp flags 0x4,0x10 accept\n\
              {opened}\
              \t\toifname \"virtax-net0\" counter packets 3 bytes 240 drop\n\
              \t}}\n}}\n"
@@ -1054,6 +1054,222 @@ fn the_hosts_tracking_of_a_connection_over_ipv6_is_forgotten_by_its_address() {
             "none is left"
         );
     });
+}
+
+const PSH: u8 = 0x08;
+const URG: u8 = 0x20;
+
+/// The flags of the TCP segment `to` answers one of `flags` with, which
+/// `from` sends it out of nowhere, as a segment of a flow no one has; none
+/// where nothing comes back within a short while.
+fn answer_over_tcp(from: (Ipv6Addr, u16), to: (Ipv6Addr, u16), flags: u8) -> Option<u8> {
+    // SAFETY: socket has no memory preconditions; a descriptor it returns is owned by no one else.
+    let raw = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_RAW, libc::IPPROTO_TCP) };
+    assert!(raw >= 0, "a raw socket: {}", io::Error::last_os_error());
+    // SAFETY: raw is a descriptor just opened here and owned by nothing else.
+    let raw = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
+    let wait = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 100_000,
+    };
+    // SAFETY: wait is a timeval that lives across the call, its size given.
+    let set = unsafe {
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(&raw),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const wait).cast(),
+            u32::try_from(size_of::<libc::timeval>()).expect("small"),
+        )
+    };
+    assert_eq!(set, 0, "a timeout: {}", io::Error::last_os_error());
+    let mut segment = Vec::with_capacity(20);
+    segment.extend(from.1.to_be_bytes());
+    segment.extend(to.1.to_be_bytes());
+    segment.extend(0x1234_5678_u32.to_be_bytes());
+    segment.extend(0x0000_1000_u32.to_be_bytes());
+    segment.extend([0x50, flags]);
+    segment.extend(1024_u16.to_be_bytes());
+    segment.extend([0, 0, 0, 0]);
+    let mut pseudo = Vec::with_capacity(60);
+    pseudo.extend(from.0.octets());
+    pseudo.extend(to.0.octets());
+    pseudo.extend(u32::try_from(segment.len()).expect("small").to_be_bytes());
+    pseudo.extend([0, 0, 0, maps::protocol::TCP]);
+    pseudo.extend(&segment);
+    let sum = checksum(&pseudo);
+    segment[16..18].copy_from_slice(&sum.to_be_bytes());
+    let towards = libc::sockaddr_in6 {
+        sin6_family: libc::sa_family_t::try_from(libc::AF_INET6).expect("a family"),
+        sin6_port: 0,
+        sin6_flowinfo: 0,
+        sin6_addr: libc::in6_addr {
+            s6_addr: to.0.octets(),
+        },
+        sin6_scope_id: 0,
+    };
+    // SAFETY: segment and towards live across the call, their sizes given.
+    let sent = unsafe {
+        libc::sendto(
+            std::os::fd::AsRawFd::as_raw_fd(&raw),
+            segment.as_ptr().cast(),
+            segment.len(),
+            0,
+            (&raw const towards).cast(),
+            libc::socklen_t::try_from(size_of::<libc::sockaddr_in6>()).expect("a length"),
+        )
+    };
+    assert_eq!(
+        usize::try_from(sent).ok(),
+        Some(segment.len()),
+        "sendto: {}",
+        io::Error::last_os_error()
+    );
+    let began = std::time::Instant::now();
+    let mut taken = [0_u8; 1500];
+    while began.elapsed() < Duration::from_millis(600) {
+        // SAFETY: taken is a buffer of its given size that lives across the call.
+        let read = unsafe {
+            libc::recv(
+                std::os::fd::AsRawFd::as_raw_fd(&raw),
+                taken.as_mut_ptr().cast(),
+                taken.len(),
+                0,
+            )
+        };
+        let Ok(read) = usize::try_from(read) else {
+            continue;
+        };
+        // What a raw socket takes over IPv6 begins after the IPv6 header.
+        let tcp = &taken[..read];
+        if read >= 14
+            && u16::from_be_bytes([tcp[0], tcp[1]]) == to.1
+            && u16::from_be_bytes([tcp[2], tcp[3]]) == from.1
+        {
+            return Some(tcp[13]);
+        }
+    }
+    None
+}
+
+/// The table for IPv6 on the card's link between an outside and a machine,
+/// each with a kernel of its own. What the outside sends a machine out of
+/// nowhere says nothing of which ports listen there that no public port
+/// points at: a closed port and a listening one answer alike, or the
+/// segment never reaches them. A flow the machine opened, and the host has
+/// no record of, goes on all the same.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn the_table_on_the_cards_link_says_nothing_of_what_listens_and_lets_a_flow_the_host_never_saw_go_on()
+ {
+    if Named::cannot_be_made() || cannot_track() {
+        return;
+    }
+    let out = Named::new("vx-six-o");
+    let host = Named::new("vx-six-w");
+    let machine = Named::new("vx-six-m");
+    let outside: Ipv6Addr = "2001:db8:6::2".parse().expect("an address");
+    let gateway = machine6(1);
+    let own = machine6(2);
+    sh(&format!(
+        "ip -n {h} link add card type veth peer name cable netns {o}
+ip -n {h} link add {DEVICE} type veth peer name eth0 netns {m}
+ip netns exec {h} sysctl -qw net.ipv6.conf.all.forwarding=1
+ip -n {h} link set card up
+ip -n {h} addr add 2001:db8:6::1/64 dev card nodad
+ip -n {h} link set {DEVICE} up
+ip -n {h} addr add {gateway}/64 dev {DEVICE} nodad
+ip -n {o} link set cable up
+ip -n {o} addr add {outside}/64 dev cable nodad
+ip -n {o} route add {prefix}/64 via 2001:db8:6::1
+ip -n {m} link set eth0 up
+ip -n {m} addr add {own}/64 dev eth0 nodad
+ip -n {m} route add default via {gateway}",
+        h = host.0,
+        o = out.0,
+        m = machine.0,
+        prefix = prefix6(),
+    ));
+    let direct = Ipv6 {
+        prefix: PREFIX,
+        outside: Ipv6Outside::Direct,
+        card: Some("card".parse().expect("a card")),
+    };
+    // The machine listens at a port a public port points at and at one
+    // none points at; at a third nothing listens.
+    let (public, listening, closed) = (8080, 8081, 8082);
+    let published = BTreeSet::from([(own, maps::protocol::TCP, public)]);
+    host.within(|| crate::outside::keep6(&direct, DEVICE, &published).expect("the table"));
+    let _public =
+        machine.within(|| std::net::TcpListener::bind((own, public)).expect("the machine listens"));
+    let _listening = machine
+        .within(|| std::net::TcpListener::bind((own, listening)).expect("the machine listens"));
+    let dropped = || {
+        let listed = host
+            .within(|| nft(&["list", "chain", "ip6", "virtax-net", "forward"]))
+            .expect("the chain is listed");
+        let (_, count) = listed
+            .split_once("counter packets ")
+            .expect("the rule that drops counts");
+        count
+            .split(' ')
+            .next()
+            .and_then(|count| count.parse::<u64>().ok())
+            .expect("a count")
+    };
+    // What the machine's port answers a segment out of nowhere with, and
+    // how many packets the table dropped for it.
+    let mut from = 40000_u16;
+    let mut said = |port: u16, flags: u8| {
+        from += 1;
+        let before = dropped();
+        let answer = out.within(|| answer_over_tcp((outside, from), (own, port), flags));
+        (answer, dropped() - before)
+    };
+    // A segment with neither ACK nor RST is of no open flow. A closed port
+    // would answer it with a reset and a listening one with nothing: it
+    // reaches neither.
+    for flags in [FIN, 0, FIN | PSH | URG, SYN] {
+        for port in [listening, closed] {
+            assert_eq!(said(port, flags), (None, 1), "{flags:#04x} to {port}");
+        }
+    }
+    // One with RST passes, and neither answers it.
+    for flags in [RST, RST | ACK] {
+        for port in [listening, closed] {
+            assert_eq!(said(port, flags), (None, 0), "{flags:#04x} to {port}");
+        }
+    }
+    // One with ACK passes, and both answer it with a reset.
+    for flags in [ACK, SYN | ACK, FIN | ACK] {
+        for port in [listening, closed] {
+            assert_eq!(said(port, flags), (Some(RST), 0), "{flags:#04x} to {port}");
+        }
+    }
+    // A SYN alone opens a flow to the port a public port points at.
+    assert_eq!(said(public, SYN), (Some(SYN | ACK), 0));
+
+    // The machine opens a flow, and the host forgets it, as the host a
+    // machine moves to never saw it: what the outside then sends in it
+    // reaches the machine, and nothing of it is dropped.
+    let listener =
+        out.within(|| std::net::TcpListener::bind((outside, 9000)).expect("the outside listens"));
+    let mut stream = machine
+        .within(|| std::net::TcpStream::connect((outside, 9000)).expect("the machine connects"));
+    let (mut peer, _) = listener.accept().expect("the machine's connection");
+    let before = dropped();
+    let forgotten = host
+        .within(|| crate::conntrack::forget6(|address| address == own))
+        .expect("forgotten");
+    assert!(forgotten >= 1, "{forgotten}");
+    std::io::Write::write_all(&mut peer, b"on").expect("the outside sends");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("a timeout");
+    let mut taken = [0_u8; 2];
+    std::io::Read::read_exact(&mut stream, &mut taken).expect("the machine takes it");
+    assert_eq!(&taken, b"on");
+    assert_eq!(dropped(), before);
 }
 
 #[test]

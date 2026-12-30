@@ -314,9 +314,20 @@ pub(crate) type Published6 = (Ipv6Addr, u8, u16);
 /// (`direct`), nothing is translated, and the outside opens flows to the
 /// machines' ports that public ports point at (`published`), and to no
 /// other. A flow that was open before the host tracked it (its machine
-/// moved here, the host started again) goes on: a TCP segment that opens
-/// nothing passes without a flow, as does the word that a packet was too
+/// moved here, the host started again) goes on: a TCP segment that carries
+/// ACK or RST passes without a flow, as does the word that a packet was too
 /// big, which is no answer in a flow this host has not seen from its start.
+///
+/// Every segment of an open flow after its first carries ACK, the answer to
+/// a SYN the machine sent just before it moved among them, and a peer that
+/// forgot the flow answers with RST alone: these are all an open flow has.
+/// Neither tells the outside what listens on a machine. A segment with ACK
+/// that no flow has is answered with a reset by a port that is closed and
+/// by one that listens alike, and one with RST by neither. A segment with
+/// neither is another matter: a closed port answers it with a reset and a
+/// listening one with nothing, so it would say which of a machine's ports
+/// listen that no public port points at. It is of no open flow, and passes
+/// only to a published port, as a SYN alone does.
 ///
 /// The table has the same parts either way, so that one written for the
 /// other way is put right by this. All of it is one transaction: no packet
@@ -337,7 +348,7 @@ pub(crate) fn table6(ipv6: &Ipv6, device: &str, published: &BTreeSet<Published6>
         Ipv6Outside::Direct => (
             format!(
                 "{to_machines} icmpv6 type packet-too-big accept\n\
-                 {to_machines} tcp flags & (syn | ack) != syn accept\n\
+                 {to_machines} tcp flags & (ack | rst) != 0 accept\n\
                  {to_machines} ip6 daddr . meta l4proto . th dport @published accept\n"
             ),
             elements6(published),
