@@ -4,12 +4,13 @@
 //! ([`v6::global`]), so every decision is made with what the maps already
 //! say of that IPv4 address: no map holds an IPv6 address.
 
-use aya_ebpf::bindings::tcx_action_base::TCX_NEXT;
 use aya_ebpf::programs::TcContext;
 use virtax_network_maps::v6::{self, kind};
 use virtax_network_maps::{Address, Config, Config6, hardware, scope, wrapped};
 
 use crate::decision::{Decision, Reason};
+use crate::egress6::{self, Leaving};
+use crate::outside6::{self, Way};
 use crate::packet::{self, Frame, Ipv6, same};
 use crate::{deliver, maps, ndp};
 
@@ -63,7 +64,25 @@ fn decide(ctx: &TcContext, config: &Config, config6: &Config6) -> Decision {
     if v6::within(&config6.prefix, &ip.destination) {
         return to_a_machine(frame, ip, config, own);
     }
-    Decision::Drop(Reason::NoWayOut)
+    // Everything else is for the outside, and goes into the host only when
+    // the host would send it there: no map names the nodes and the host's
+    // own addresses over IPv6, as the maps do over IPv4.
+    if v6::never_outside(&ip.destination) {
+        return Decision::Drop(Reason::Node);
+    }
+    if config6.outside == 0 {
+        return Decision::Drop(Reason::NoWayOut);
+    }
+    match outside6::way(ctx, config, config6, ip) {
+        Way::Out => {}
+        Way::ThisHost => return Decision::Drop(Reason::Node),
+        Way::NotOut => return Decision::Drop(Reason::NoWayOut),
+        Way::Unknown => return Decision::Drop(Reason::Unlooked),
+    }
+    if !egress6::allows(maps::egress(own), &Leaving::of(frame, ip)) {
+        return Decision::Drop(Reason::Egress);
+    }
+    deliver::to_the_host(frame, config)
 }
 
 /// What a machine sends to an address under the cluster's prefix: to the
@@ -75,8 +94,15 @@ fn to_a_machine(frame: Frame, ip: &mut Ipv6, config: &Config, own: Address) -> D
     let Some(to) = v6::embedded(&ip.destination) else {
         return Decision::Drop(Reason::NoRoute);
     };
+    // The gateway's address under the prefix is the worker's own. Nothing
+    // records what the worker opened to a machine over IPv6, so a machine
+    // sends it nothing but the answer to an echo, which opens nothing.
     if same(&to, &config.gateway) {
-        return Decision::Drop(Reason::Node);
+        return if answers_an_echo(frame, ip) {
+            deliver::to_the_host(frame, config)
+        } else {
+            Decision::Drop(Reason::Node)
+        };
     }
     let Some(net) = maps::net(to) else {
         return Decision::Drop(Reason::NoRoute);
@@ -92,10 +118,9 @@ fn to_a_machine(frame: Frame, ip: &mut Ipv6, config: &Config, own: Address) -> D
     deliver::to_net(frame, config, &net, scope::CLUSTER, to, wrapped::NORMAL)
 }
 
-pub fn from_this_host(_ctx: &TcContext, _config: &Config, _config6: &Config6) -> i32 {
-    TCX_NEXT
-}
-
-pub fn from_other_hosts(_ctx: &TcContext, _config: &Config, _config6: &Config6) -> i32 {
-    TCX_NEXT
+fn answers_an_echo(frame: Frame, ip: &Ipv6) -> bool {
+    ip.next == v6::ICMP6
+        && frame
+            .icmp6()
+            .is_some_and(|icmp| icmp.kind == kind::ECHO_REPLY)
 }

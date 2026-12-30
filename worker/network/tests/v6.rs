@@ -31,6 +31,8 @@ const NEIGHBOURS_TAP: u32 = 42;
 const OTHER_NETWORK_TAP: u32 = 43;
 const TUNNEL: u32 = 99;
 const DEVICE: u32 = 98;
+const CARD: u32 = 97;
+const OTHER_CARD: u32 = 96;
 
 const PREFIX: Prefix = [0xfd, 0x5a, 0x17, 0x2b, 0x00, 0x01, 0x00, 0x00];
 const MTU: u16 = 1450;
@@ -51,6 +53,14 @@ const NOBODY: Address = [10, 64, 9, 9];
 
 const NETWORK: u64 = 1;
 const OTHER_NETWORK: u64 = 2;
+
+/// What a worker given the prefix and an outside card tells the programs.
+const ON: Config6 = Config6 {
+    prefix: PREFIX,
+    outside: CARD,
+    flags: flags6::ON,
+    advertisement: v6::router_advertisement(&PREFIX, GATEWAY, MTU),
+};
 
 const UNTOUCHED: Trace = Trace {
     action: u32::MAX,
@@ -161,7 +171,11 @@ struct Kernel {
 impl Kernel {
     /// The three programs loaded with the maps filled and IPv6 on, in a
     /// network namespace of this thread's own, where the device the
-    /// machines' traffic enters the host by is [`DEVICE`].
+    /// machines' traffic enters the host by is [`DEVICE`] and the host
+    /// forwards. Its outside card is [`CARD`], whose own link is
+    /// `2001:db8:c::/64` and whose router there takes everything else, but
+    /// for `2001:db8:d::/48`, which leaves by [`OTHER_CARD`]: what a machine
+    /// sends to the outside is looked up in the host's real routes.
     fn new() -> Self {
         // SAFETY: unshare has no memory preconditions; it moves only this thread into a network namespace of its own.
         let unshared = unsafe { libc::unshare(libc::CLONE_NEWNET) };
@@ -174,8 +188,25 @@ impl Kernel {
         host(&format!(
             "ip link set lo up
             ip link add machines0 index {DEVICE} type dummy
-            ip link set machines0 up"
+            ip link set machines0 up
+            ip link add card0 index {CARD} type veth peer name card0-far
+            ip link set card0 up
+            ip link set card0-far up
+            ip -6 address add 2001:db8:c::1/64 dev card0 nodad
+            ip -6 route add default via 2001:db8:c::fe dev card0
+            ip link add other0 index {OTHER_CARD} type dummy
+            ip link set other0 up
+            ip -6 address add 2001:db8:e::1/64 dev other0 nodad
+            ip -6 route add 2001:db8:d::/48 via 2001:db8:e::fe dev other0
+            echo 1 > /proc/sys/net/ipv6/conf/all/forwarding"
         ));
+        for route in [
+            "local 2001:db8:c::1",
+            "local 2001:db8:e::1",
+            "anycast 2001:db8:c::",
+        ] {
+            the_host_takes(route);
+        }
         let pins = Pins::mount();
         let mut ebpf = EbpfLoader::new()
             .default_map_pin_directory(pins.directory.path())
@@ -210,12 +241,7 @@ impl Kernel {
         self.array(names::CONFIG)
             .set(0, &config, 0)
             .expect("config");
-        self.ipv6(&Config6 {
-            prefix: PREFIX,
-            outside: 0,
-            flags: flags6::ON,
-            advertisement: v6::router_advertisement(&PREFIX, GATEWAY, MTU),
-        });
+        self.ipv6(&ON);
 
         let mut taps = self.hash::<u32, Tap>(names::TAPS);
         for (ifindex, address) in [
@@ -282,6 +308,14 @@ impl Kernel {
     fn egress(&mut self, address: Address, egress: Egress) {
         self.hash::<Address, Egress>(names::EGRESS)
             .insert(&address, &egress, 0)
+            .expect("egress");
+    }
+
+    /// The net at `address` as it is before the worker wrote what it lets
+    /// out.
+    fn no_egress_yet(&mut self, address: Address) {
+        self.hash::<Address, Egress>(names::EGRESS)
+            .remove(&address)
             .expect("egress");
     }
 
@@ -387,6 +421,20 @@ fn host(script: &str) {
         .status()
         .expect("sh runs");
     assert!(status.success(), "setting up the host: {script}");
+}
+
+/// Waits for `route` among those the host takes packets for itself by. The
+/// kernel gives an address its route some time after the address itself,
+/// once the address's device is seen to have a link, and until then the
+/// address is a neighbour's like any other of its link.
+fn the_host_takes(route: &str) {
+    host(&format!(
+        "for _ in $(seq 1000); do
+            if ip -6 route show table local | grep -q '^{route} '; then exit 0; fi
+            sleep 0.01
+        done
+        exit 1"
+    ));
 }
 
 /// The context of a frame that arrives at the device `ifindex`.
@@ -593,6 +641,18 @@ fn from_the_sender(source: Address6, destination: Address6, next: u8, payload: &
     )
 }
 
+/// What the host sends out of the worker's device, whose hardware address
+/// is the gateway's: the kernel asks no neighbour there, and sends each frame
+/// to the device's own address.
+fn from_the_host(source: Address6, destination: Address6, next: u8, payload: &[u8]) -> Vec<u8> {
+    frame(
+        hardware(GATEWAY),
+        hardware(GATEWAY),
+        ETHERNET_IPV6,
+        &ipv6(source, destination, next, v6::HOP_LIMIT - 1, payload),
+    )
+}
+
 fn echo_from_the_sender(destination: Address6) -> Vec<u8> {
     let source = global(SENDER);
     let request = echo(&source, &destination, kind::ECHO_REQUEST);
@@ -755,6 +815,14 @@ fn wrapped_to(run: &Run, remote: Address, wrapping: u32) {
     );
 }
 
+/// The frame goes into the host as the machine sent it: nothing but the host
+/// routes it on, so its hop limit is the host's to lower.
+fn into_the_host(run: &Run, sent: &[u8]) {
+    redirected(run, DEVICE);
+    assert_eq!(run.packet[..6], hardware(GATEWAY));
+    assert_eq!(run.packet[6..], sent[6..]);
+}
+
 /// The frame left is the gateway's `answer` to the sender's machine, sent
 /// back out of its tap.
 fn answered(run: &Run, answer: &[u8]) {
@@ -813,12 +881,6 @@ fn what_is_not_ipv6_is_passed_on_by_each_program() {
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn with_ipv6_off_every_frame_is_passed_on() {
     let mut kernel = Kernel::new();
-    let on = Config6 {
-        prefix: PREFIX,
-        outside: 0,
-        flags: flags6::ON,
-        advertisement: v6::router_advertisement(&PREFIX, GATEWAY, MTU),
-    };
     let never_written = Config6 {
         prefix: [0; 8],
         outside: 0,
@@ -827,7 +889,7 @@ fn with_ipv6_off_every_frame_is_passed_on() {
     };
     // A worker whose prefix was taken away again writes the flag clear,
     // whatever else is left in the map.
-    let switched_off = Config6 { flags: 0, ..on };
+    let switched_off = Config6 { flags: 0, ..ON };
     let asks = Asking::from(v6::link_local(SENDER)).frame();
     let echo = echo_from_the_sender(global(NEIGHBOUR));
     for off in [never_written, switched_off] {
@@ -845,7 +907,7 @@ fn with_ipv6_off_every_frame_is_passed_on() {
         assert_eq!(kernel.asked(SENDER), None);
         assert_eq!(kernel.seen(SENDER), None);
     }
-    kernel.ipv6(&on);
+    kernel.ipv6(&ON);
     redirected(&kernel.sent_by_the_machine(&asks), LOOPBACK);
 }
 
@@ -1357,33 +1419,536 @@ fn what_a_machine_sends_to_a_group_reaches_nobody() {
 
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
-fn a_machine_opens_nothing_to_the_gateway() {
+fn a_machine_sends_the_gateway_nothing_but_the_answer_to_an_echo() {
     let mut kernel = Kernel::new();
     let gateway = global(GATEWAY);
+    let source = global(SENDER);
+    let answer = from_the_sender(
+        source,
+        gateway,
+        v6::ICMP6,
+        &echo(&source, &gateway, kind::ECHO_REPLY),
+    );
+    into_the_host(&kernel.sent_by_the_machine(&answer), &answer);
+    // An answer with nothing after its header is one still; a frame that
+    // ends before the header is none.
+    into_the_host(
+        &kernel.sent_by_the_machine(&answer[..CARRIED + 4]),
+        &answer[..CARRIED + 4],
+    );
+    let mut hidden = vec![v6::ICMP6, 0, 1, 4, 0, 0, 0, 0];
+    hidden.extend_from_slice(&echo(&source, &gateway, kind::ECHO_REPLY));
     for sent in [
         echo_from_the_sender(gateway),
         tcp_from_the_sender(gateway, 22),
-        from_the_sender(global(SENDER), gateway, v6::UDP, &udp(40000, 53, b"names")),
+        from_the_sender(source, gateway, v6::UDP, &udp(40000, 53, b"names")),
+        from_the_sender(source, gateway, HOP_BY_HOP, &hidden),
+        from_the_sender(source, gateway, NO_NEXT_HEADER, &[]),
     ] {
         dropped(&kernel.sent_by_the_machine(&sent), reason::NODE);
     }
 }
 
+/// An address behind the router of the outside card's link.
+const FAR: &str = "2001:db8:ffff::7";
+
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
-fn nothing_leaves_for_the_outside_yet() {
+fn what_a_machine_sends_to_the_outside_goes_into_the_host() {
     let mut kernel = Kernel::new();
+    let source = global(SENDER);
+    let far = address(FAR);
+    let outside = [
+        echo_from_the_sender(far),
+        tcp_from_the_sender(far, 443),
+        from_the_sender(source, far, v6::UDP, &udp(40000, 53, b"names")),
+        from_the_sender(source, far, NO_NEXT_HEADER, &[]),
+        // Another cluster's machines are the outside too.
+        echo_from_the_sender(address("fd5a:172b:2::aff:fe40:3")),
+        echo_from_the_sender(address("64:ff9b::c000:201")),
+    ];
+    // The host has not asked for the router's hardware address yet.
+    for sent in &outside {
+        into_the_host(&kernel.sent_by_the_machine(sent), sent);
+    }
+    // And once it knows it.
+    host("ip -6 neighbour replace 2001:db8:c::fe lladdr 02:00:00:00:00:fe dev card0 nud permanent");
+    for sent in &outside {
+        into_the_host(&kernel.sent_by_the_machine(sent), sent);
+    }
+    assert!(kernel.seen(SENDER).is_some(), "the sender is seen to send");
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machine_reaches_no_neighbour_on_the_outside_cards_own_link() {
+    let mut kernel = Kernel::new();
+    // Where the cluster's nodes are: an address of the link, and the
+    // router's own.
+    for destination in ["2001:db8:c::99", "2001:db8:c::fe"] {
+        for sent in [
+            echo_from_the_sender(address(destination)),
+            tcp_from_the_sender(address(destination), 22),
+        ] {
+            dropped(&kernel.sent_by_the_machine(&sent), reason::NO_WAY_OUT);
+        }
+    }
+    // Whether or not the host knows the neighbour's hardware address.
+    host("ip -6 neighbour replace 2001:db8:c::99 lladdr 02:00:00:00:00:99 dev card0 nud permanent");
+    dropped(
+        &kernel.sent_by_the_machine(&echo_from_the_sender(address("2001:db8:c::99"))),
+        reason::NO_WAY_OUT,
+    );
+    // A neighbour the host reaches through a router of that link is not on
+    // the link.
+    host("ip -6 route add 2001:db8:c:0:8000::/65 via 2001:db8:c::fe dev card0");
+    let sent = echo_from_the_sender(address("2001:db8:c:0:8000::99"));
+    into_the_host(&kernel.sent_by_the_machine(&sent), &sent);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machine_reaches_no_address_of_the_host() {
+    let mut kernel = Kernel::new();
+    host("ip -6 address add 2001:db8:a::1/128 dev lo nodad");
+    the_host_takes("local 2001:db8:a::1");
     for destination in [
-        address("2001:db8:ffff::7"),
-        address("fd5a:172b:2::aff:fe40:3"),
-        v6::link_local(GATEWAY),
-        address("::1"),
+        "2001:db8:c::1",
+        "2001:db8:e::1",
+        "2001:db8:a::1",
+        // The address every router of a link answers to: the host's own
+        // while it forwards.
+        "2001:db8:c::",
+    ] {
+        for sent in [
+            echo_from_the_sender(address(destination)),
+            tcp_from_the_sender(address(destination), 22),
+        ] {
+            dropped(&kernel.sent_by_the_machine(&sent), reason::NODE);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_the_host_has_no_route_for_does_not_leave() {
+    let mut kernel = Kernel::new();
+    let sent = echo_from_the_sender(address(FAR));
+    into_the_host(&kernel.sent_by_the_machine(&sent), &sent);
+    host("ip -6 route del default via 2001:db8:c::fe dev card0");
+    dropped(&kernel.sent_by_the_machine(&sent), reason::NODE);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_the_host_would_send_another_way_does_not_leave() {
+    let mut kernel = Kernel::new();
+    host(
+        "ip -6 route add unreachable 2001:db8:bad1::/48
+        ip -6 route add prohibit 2001:db8:bad2::/48
+        ip -6 route add blackhole 2001:db8:bad3::/48",
+    );
+    for destination in [
+        // Out of another card, through a router and to a neighbour.
+        "2001:db8:d::7",
+        "2001:db8:e::99",
+        "2001:db8:bad1::7",
+        "2001:db8:bad2::7",
+        "2001:db8:bad3::7",
     ] {
         dropped(
-            &kernel.sent_by_the_machine(&echo_from_the_sender(destination)),
+            &kernel.sent_by_the_machine(&echo_from_the_sender(address(destination))),
             reason::NO_WAY_OUT,
         );
     }
+    // The outside card is the one the worker names, whichever routes the
+    // host has.
+    kernel.ipv6(&Config6 {
+        outside: OTHER_CARD,
+        ..ON
+    });
+    let sent = echo_from_the_sender(address("2001:db8:d::7"));
+    into_the_host(&kernel.sent_by_the_machine(&sent), &sent);
+    dropped(
+        &kernel.sent_by_the_machine(&echo_from_the_sender(address(FAR))),
+        reason::NO_WAY_OUT,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn nothing_leaves_a_host_that_does_not_forward_what_the_machines_send() {
+    let mut kernel = Kernel::new();
+    let sent = echo_from_the_sender(address(FAR));
+    into_the_host(&kernel.sent_by_the_machine(&sent), &sent);
+    // Then the host's own addresses cannot be told from the outside, and
+    // the answer is the one for them.
+    host("echo 0 > /proc/sys/net/ipv6/conf/machines0/forwarding");
+    dropped(&kernel.sent_by_the_machine(&sent), reason::NODE);
+    dropped(
+        &kernel.sent_by_the_machine(&echo_from_the_sender(address("2001:db8:c::99"))),
+        reason::NODE,
+    );
+    // A machine still reaches its neighbours: the host forwards none of that.
+    redirected(
+        &kernel.sent_by_the_machine(&echo_from_the_sender(global(NEIGHBOUR))),
+        NEIGHBOURS_TAP,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn nothing_leaves_a_worker_with_no_outside_card() {
+    let mut kernel = Kernel::new();
+    kernel.ipv6(&Config6 { outside: 0, ..ON });
+    for destination in [FAR, "2001:db8:c::99", "2001:db8:d::7"] {
+        dropped(
+            &kernel.sent_by_the_machine(&echo_from_the_sender(address(destination))),
+            reason::NO_WAY_OUT,
+        );
+    }
+    redirected(
+        &kernel.sent_by_the_machine(&echo_from_the_sender(global(NEIGHBOUR))),
+        NEIGHBOURS_TAP,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_is_never_outside_does_not_go_into_the_host() {
+    let mut kernel = Kernel::new();
+    // Routes that would take each of them out of the card, were the routes
+    // asked.
+    host(
+        "ip -6 route add ::/96 via 2001:db8:c::fe dev card0
+        ip -6 route add ::ffff:0:0/96 via 2001:db8:c::fe dev card0",
+    );
+    for destination in [
+        v6::link_local(GATEWAY),
+        v6::link_local(NEIGHBOUR),
+        address("fe80::1"),
+        address("::1"),
+        v6::UNSPECIFIED,
+        address("::ffff:192.0.2.1"),
+        address("::192.0.2.1"),
+    ] {
+        for sent in [
+            echo_from_the_sender(destination),
+            tcp_from_the_sender(destination, 22),
+        ] {
+            dropped(&kernel.sent_by_the_machine(&sent), reason::NODE);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_net_let_out_nothing_sends_nothing_to_the_outside() {
+    let mut kernel = Kernel::new();
+    let far = address(FAR);
+    let mut nothing = rules(&[]);
+    nothing.verdict = verdict::NOTHING;
+    kernel.egress(SENDER, nothing);
+    for sent in [echo_from_the_sender(far), tcp_from_the_sender(far, 443)] {
+        dropped(&kernel.sent_by_the_machine(&sent), reason::EGRESS);
+    }
+    // Before the worker wrote what the net lets out, it lets out nothing.
+    kernel.no_egress_yet(SENDER);
+    dropped(
+        &kernel.sent_by_the_machine(&tcp_from_the_sender(far, 443)),
+        reason::EGRESS,
+    );
+    // Its neighbours are not the outside, as over IPv4.
+    redirected(
+        &kernel.sent_by_the_machine(&echo_from_the_sender(global(NEIGHBOUR))),
+        NEIGHBOURS_TAP,
+    );
+}
+
+const EVERYWHERE: (Address, u8) = ([0; 4], 0);
+const EVERY_PORT: (u16, u16) = (0, u16::MAX);
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_rule_for_every_address_decides_what_leaves_over_ipv6() {
+    let mut kernel = Kernel::new();
+    let source = global(SENDER);
+    let far = address(FAR);
+    kernel.egress(
+        SENDER,
+        rules(&[
+            rule(false, EVERYWHERE, protocol::TCP, (25, 25)),
+            rule(true, EVERYWHERE, protocol::ANY, EVERY_PORT),
+        ]),
+    );
+    dropped(
+        &kernel.sent_by_the_machine(&tcp_from_the_sender(far, 25)),
+        reason::EGRESS,
+    );
+    for sent in [
+        tcp_from_the_sender(far, 443),
+        tcp_from_the_sender(far, 24),
+        tcp_from_the_sender(far, 26),
+        from_the_sender(source, far, v6::UDP, &udp(40000, 25, b"")),
+        echo_from_the_sender(far),
+    ] {
+        into_the_host(&kernel.sent_by_the_machine(&sent), &sent);
+    }
+
+    // A span of ports of one protocol, and nothing else.
+    kernel.egress(
+        SENDER,
+        rules(&[rule(true, EVERYWHERE, protocol::UDP, (53, 54))]),
+    );
+    for port in [53, 54] {
+        let sent = from_the_sender(source, far, v6::UDP, &udp(40000, port, b"names"));
+        into_the_host(&kernel.sent_by_the_machine(&sent), &sent);
+    }
+    for sent in [
+        from_the_sender(source, far, v6::UDP, &udp(40000, 52, b"names")),
+        from_the_sender(source, far, v6::UDP, &udp(40000, 55, b"names")),
+        tcp_from_the_sender(far, 53),
+        echo_from_the_sender(far),
+        // A datagram that ends before its ports: none was read.
+        from_the_sender(source, far, v6::UDP, &[0x9c]),
+    ] {
+        dropped(&kernel.sent_by_the_machine(&sent), reason::EGRESS);
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_rule_for_icmp_is_one_for_icmpv6() {
+    let mut kernel = Kernel::new();
+    let far = address(FAR);
+    kernel.egress(
+        SENDER,
+        rules(&[rule(true, EVERYWHERE, protocol::ICMP, EVERY_PORT)]),
+    );
+    let sent = echo_from_the_sender(far);
+    into_the_host(&kernel.sent_by_the_machine(&sent), &sent);
+    dropped(
+        &kernel.sent_by_the_machine(&tcp_from_the_sender(far, 443)),
+        reason::EGRESS,
+    );
+    kernel.egress(
+        SENDER,
+        rules(&[
+            rule(false, EVERYWHERE, protocol::ICMP, EVERY_PORT),
+            rule(true, EVERYWHERE, protocol::ANY, EVERY_PORT),
+        ]),
+    );
+    dropped(&kernel.sent_by_the_machine(&sent), reason::EGRESS);
+    let sent = tcp_from_the_sender(far, 443);
+    into_the_host(&kernel.sent_by_the_machine(&sent), &sent);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_rule_for_some_addresses_says_nothing_of_ipv6() {
+    let mut kernel = Kernel::new();
+    let far = address(FAR);
+    let outside = [
+        echo_from_the_sender(far),
+        tcp_from_the_sender(far, 443),
+        from_the_sender(global(SENDER), far, v6::UDP, &udp(40000, 53, b"names")),
+    ];
+    for list in [
+        // Over IPv4 a packet no rule matches leaves; over IPv6 a net with
+        // rules is let out only by a rule that speaks of every address.
+        &[][..],
+        &[rule(
+            true,
+            ([203, 0, 113, 0], 24),
+            protocol::ANY,
+            EVERY_PORT,
+        )][..],
+        &[rule(true, ([0, 0, 0, 0], 1), protocol::ANY, EVERY_PORT)][..],
+        &[
+            rule(false, ([10, 0, 0, 0], 8), protocol::ANY, EVERY_PORT),
+            rule(true, ([128, 0, 0, 0], 1), protocol::ANY, EVERY_PORT),
+        ][..],
+    ] {
+        kernel.egress(SENDER, rules(list));
+        for sent in &outside {
+            dropped(&kernel.sent_by_the_machine(sent), reason::EGRESS);
+        }
+    }
+    // A rule for some addresses does not stand in the way of a later one
+    // for all, either.
+    kernel.egress(
+        SENDER,
+        rules(&[
+            rule(false, ([128, 0, 0, 0], 1), protocol::ANY, EVERY_PORT),
+            rule(true, EVERYWHERE, protocol::ANY, EVERY_PORT),
+        ]),
+    );
+    for sent in &outside {
+        into_the_host(&kernel.sent_by_the_machine(sent), sent);
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn under_rules_a_packet_whose_ports_cannot_be_read_does_not_leave() {
+    let mut kernel = Kernel::new();
+    let source = global(SENDER);
+    let far = address(FAR);
+    // A TCP segment for port 25 behind eight bytes of hop-by-hop options,
+    // behind a fragment header, and behind a destination options header;
+    // then what carries no ports at all.
+    let mut behind_options = vec![v6::TCP, 0, 1, 4, 0, 0, 0, 0];
+    behind_options.extend_from_slice(&tcp(40000, 25));
+    let mut fragment = vec![v6::TCP, 0, 0, 1, 0, 0, 0, 7];
+    fragment.extend_from_slice(&tcp(40000, 25));
+    let unreadable = [
+        from_the_sender(source, far, HOP_BY_HOP, &behind_options),
+        from_the_sender(source, far, 44, &fragment),
+        from_the_sender(source, far, 60, &behind_options),
+        from_the_sender(source, far, 50, &[0; 16]),
+        from_the_sender(source, far, 47, &[0; 16]),
+        from_the_sender(source, far, NO_NEXT_HEADER, &[]),
+    ];
+    // Even the rule that lets everything out of every port lets out only
+    // what it can tell from what an earlier rule might have kept in.
+    for list in [
+        &[rule(true, EVERYWHERE, protocol::ANY, EVERY_PORT)][..],
+        &[
+            rule(false, EVERYWHERE, protocol::TCP, (25, 25)),
+            rule(true, EVERYWHERE, protocol::ANY, EVERY_PORT),
+        ][..],
+    ] {
+        kernel.egress(SENDER, rules(list));
+        for sent in &unreadable {
+            dropped(&kernel.sent_by_the_machine(sent), reason::EGRESS);
+        }
+    }
+    // A net let out everything is asked nothing.
+    let mut everything = rules(&[]);
+    everything.verdict = verdict::EVERYTHING;
+    kernel.egress(SENDER, everything);
+    for sent in &unreadable {
+        into_the_host(&kernel.sent_by_the_machine(sent), sent);
+    }
+    // And between machines no rule is asked, as over IPv4.
+    kernel.egress(SENDER, rules(&[]));
+    let sent = from_the_sender(source, global(NEIGHBOUR), HOP_BY_HOP, &behind_options);
+    redirected(&kernel.sent_by_the_machine(&sent), NEIGHBOURS_TAP);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_the_host_sends_a_machine_here_arrives_at_its_tap() {
+    let mut kernel = Kernel::new();
+    let neighbour = global(NEIGHBOUR);
+    for source in [
+        // From outside, routed by the host; the worker's own.
+        address(FAR),
+        global(GATEWAY),
+        address("2001:db8:c::1"),
+    ] {
+        for sent in [
+            from_the_host(
+                source,
+                neighbour,
+                v6::ICMP6,
+                &echo(&source, &neighbour, kind::ECHO_REQUEST),
+            ),
+            from_the_host(source, neighbour, v6::TCP, &tcp(443, 40000)),
+        ] {
+            let run = kernel.sent_by_this_host(&sent);
+            redirected(&run, NEIGHBOURS_TAP);
+            // The host lowered the hop limit of what it routed already.
+            delivered(&run, &sent, NEIGHBOUR, 0);
+        }
+    }
+    assert!(
+        kernel.seen(NEIGHBOUR).is_some(),
+        "the neighbour is seen to be sent to"
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_the_host_sends_a_machine_elsewhere_is_wrapped_to_its_worker() {
+    let mut kernel = Kernel::new();
+    let source = address(FAR);
+    for (machine, worker) in [(REMOTE, OTHER_WORKER), (MOVED, NEW_WORKER)] {
+        let sent = from_the_host(source, global(machine), v6::TCP, &tcp(443, 40000));
+        let run = kernel.sent_by_this_host(&sent);
+        wrapped_to(&run, worker, wrapped::NORMAL);
+        assert_eq!(run.packet, sent);
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_the_host_sends_to_no_machine_has_no_route() {
+    let mut kernel = Kernel::new();
+    let source = address(FAR);
+    for destination in [
+        global(NOBODY),
+        global(GATEWAY),
+        address("fd5a:172b:1::1"),
+        address("fd5a:172b:1:0:1c2f:8a11:9d0e:77aa"),
+        // The same identifier under another prefix; what the host says to
+        // the link itself.
+        address("fd5a:172b:2::aff:fe40:3"),
+        address("2001:db8::3"),
+        v6::link_local(NEIGHBOUR),
+        address("ff02::1"),
+        address("ff02::16"),
+    ] {
+        let sent = from_the_host(source, destination, v6::TCP, &tcp(443, 40000));
+        dropped(&kernel.sent_by_this_host(&sent), reason::NO_ROUTE);
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machines_address_from_the_hosts_side_is_no_machines() {
+    let mut kernel = Kernel::new();
+    let neighbour = global(NEIGHBOUR);
+    for source in [
+        global(SENDER),
+        global(REMOTE),
+        global(NEIGHBOUR),
+        global(NOBODY),
+        address("fd5a:172b:1::1"),
+        address("fd5a:172b:1::"),
+    ] {
+        for destination in [neighbour, global(REMOTE), address(FAR)] {
+            let sent = from_the_host(source, destination, v6::TCP, &tcp(443, 40000));
+            let run = kernel.sent_by_this_host(&sent);
+            dropped(&run, reason::MACHINES_ADDRESS_FROM_OUTSIDE);
+            assert_eq!(run.packet, sent, "a frame dropped is not rewritten");
+        }
+    }
+    assert_eq!(kernel.seen(NEIGHBOUR), None);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_frame_from_the_host_cut_short_is_dropped_as_short() {
+    let mut kernel = Kernel::new();
+    let source = address(FAR);
+    let whole = from_the_host(source, global(NEIGHBOUR), v6::TCP, &tcp(443, 40000));
+    for length in [ETHERNET, ETHERNET + 8, CARRIED - 1] {
+        match kernel.tried(Program::FromThisHost, &whole[..length], &SkBuff::default()) {
+            Ok(run) => dropped(&run, reason::SHORT),
+            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+                eprintln!(
+                    "this kernel's test runner takes no IPv6 frame of {length} bytes ({error}): not tried here"
+                );
+            }
+            Err(error) => panic!("BPF_PROG_TEST_RUN: {error}"),
+        }
+    }
+    let mut another_version = whole.clone();
+    another_version[ETHERNET] = 0x45;
+    dropped(&kernel.sent_by_this_host(&another_version), reason::SHORT);
+    // A packet that ends with its header is whole.
+    redirected(&kernel.sent_by_this_host(&whole[..CARRIED]), NEIGHBOURS_TAP);
 }
 
 #[test]
