@@ -184,6 +184,7 @@ pub fn settings(
         single_node: None,
         owners: None,
         single_node_ingress,
+        ipv6: None,
     })
 }
 

@@ -202,6 +202,7 @@ fn worker_settings(names: &Names) -> Settings {
         single_node: Some(names.host_pins.clone()),
         owners: None,
         single_node_ingress: false,
+        ipv6: None,
     }
 }
 

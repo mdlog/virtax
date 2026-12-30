@@ -131,6 +131,7 @@ fn worker_settings(pins: PathBuf) -> Settings {
         single_node: None,
         owners: None,
         single_node_ingress: false,
+        ipv6: None,
     }
 }
 

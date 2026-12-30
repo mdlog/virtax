@@ -1,8 +1,10 @@
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
+
+use virtax_network_maps::v6::Prefix;
 
 use crate::Error;
 
@@ -44,6 +46,71 @@ pub struct Settings {
     /// ([`flags::SINGLE_NODE`](virtax_network_maps::flags::SINGLE_NODE)). A
     /// worker's are never so.
     pub single_node_ingress: bool,
+    /// IPv6 for the machines, when the cluster was given a prefix for it: a
+    /// worker given none carries IPv4 alone, as every build before did.
+    pub ipv6: Option<Ipv6>,
+}
+
+/// IPv6 for the machines of a cluster. Nothing of it is in the cluster's
+/// state: a net's address is the cluster's prefix and the interface
+/// identifier a guest makes of the net's hardware address, which is its
+/// IPv4 address, so every worker given the same prefix agrees on all of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ipv6 {
+    /// The first 64 bits of every machine's address.
+    pub prefix: Prefix,
+    pub outside: Ipv6Outside,
+    /// The card what machines send to the outside over IPv6 leaves by. With
+    /// none, machines reach each other over IPv6 and nothing outside.
+    pub card: Option<CardName>,
+}
+
+/// How what machines send over IPv6 reaches the outside, and the outside
+/// them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Ipv6Outside {
+    /// Under the worker's own address, as over IPv4: the prefix is the
+    /// cluster's alone, the outside knows no route to it and opens nothing
+    /// to a machine.
+    #[default]
+    Nat,
+    /// Under the machine's own address: the prefix is the one of the card's
+    /// own link, and each worker answers its neighbours there for the
+    /// machines it runs. A machine keeps its address wherever it runs, so
+    /// what it opened goes on when it moves, and the outside opens to it
+    /// what a public port points at.
+    Direct,
+}
+
+impl Ipv6 {
+    /// The prefix `written` gives, an address and the length 64, such as
+    /// `fd5a:172b:1::/64`.
+    ///
+    /// # Errors
+    ///
+    /// When it does not read so, has another length, or has a bit set after
+    /// its first 64: an address there is a machine's, not the cluster's.
+    pub fn prefix(written: &str) -> Result<Prefix, Error> {
+        let unreadable = || Error::Prefix6(written.to_owned());
+        let (address, length) = written.split_once('/').ok_or_else(unreadable)?;
+        let address: Ipv6Addr = address.parse().map_err(|_| unreadable())?;
+        if length != "64" {
+            return Err(unreadable());
+        }
+        let octets = address.octets();
+        let (first, rest) = octets.split_at(8);
+        let mut prefix = Prefix::default();
+        prefix.copy_from_slice(first);
+        if rest.iter().any(|byte| *byte != 0) {
+            let mut whole = [0; 16];
+            whole[..8].copy_from_slice(&prefix);
+            return Err(Error::Prefix6Bits {
+                written: written.to_owned(),
+                prefix: Ipv6Addr::from(whole),
+            });
+        }
+        Ok(prefix)
+    }
 }
 
 /// This host as one of a fabric's tunnel endpoints: the address the fabric
