@@ -17,15 +17,20 @@ mod decision;
 mod deliver;
 mod dhcp;
 mod egress;
+mod egress6;
 mod fabric;
 mod from_other_hosts;
+mod from_other_hosts6;
 mod from_this_host;
+mod from_this_host6;
 mod hairpin;
 mod machine;
 mod machine6;
 mod maps;
 mod names;
+mod ndp;
 mod nodes;
+mod outside6;
 mod packet;
 mod wrap;
 
@@ -90,7 +95,7 @@ pub fn from_other_hosts_v6(ctx: TcContext) -> i32 {
         return TCX_NEXT;
     }
     match (maps::config(), maps::config6()) {
-        (Some(config), Some(config6)) => machine6::from_other_hosts(&ctx, config, config6),
+        (Some(config), Some(config6)) => from_other_hosts6::from_other_hosts(&ctx, config, config6),
         _ => TCX_NEXT,
     }
 }
@@ -130,7 +135,7 @@ pub fn from_this_host_v6(ctx: TcContext) -> i32 {
         return TCX_NEXT;
     }
     match (maps::config(), maps::config6()) {
-        (Some(config), Some(config6)) => machine6::from_this_host(&ctx, config, config6),
+        (Some(config), Some(config6)) => from_this_host6::from_this_host(&ctx, config, config6),
         _ => TCX_NEXT,
     }
 }

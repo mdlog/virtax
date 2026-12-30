@@ -22,12 +22,15 @@
 7.0 at_the_connected_machine 127037
 7.0 at_the_edge 31182
 7.0 at_the_machine 199925
+7.0 at_the_machine_v6 24224
 7.0 back_out 2411
 7.0 from_other_hosts 62228
+7.0 from_other_hosts_v6 27
 7.0 from_the_fabric 1607
 7.0 from_the_ingress 91
 7.0 from_the_names 324
 7.0 from_this_host 1052
+7.0 from_this_host_v6 721
 7.0 to_the_ingress 304
 6.18 at_the_connected_machine 127037
 6.18 at_the_edge 22482
