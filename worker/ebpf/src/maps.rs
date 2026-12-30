@@ -7,10 +7,9 @@ use aya_ebpf::maps::lpm_trie::Key;
 use aya_ebpf::maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray};
 use virtax_fabric_maps::{Reached, Ways};
 use virtax_network_maps::{
-    Address, Back, Block, Blocks, Config, Config6, Egress, Fabric, FlowKey, Host, Left, MOST_BLOCKS, Net,
-    Pointed, Published, Range, Scoped, SingleNodeConfig, Tap, Through, Trace, flags, flags6, host,
-    most,
-    own, protocol, reason, scope, single_node_port,
+    Address, Back, Block, Blocks, Config, Config6, Egress, Fabric, FlowKey, Host, Left,
+    MOST_BLOCKS, Net, Pointed, Published, Range, Scoped, SingleNodeConfig, Tap, Through, Trace,
+    flags, flags6, host, most, own, protocol, reason, scope, single_node_port,
 };
 
 use crate::packet::tcp;
@@ -171,6 +170,12 @@ static EGRESS: HashMap<Address, Egress> = HashMap::pinned(most::NETS, BPF_F_NO_P
 #[map(name = "VIRTAX_SEEN")]
 static SEEN: HashMap<Address, u64> = HashMap::pinned(most::NETS, 0);
 
+/// The devices that asked for a router over IPv6 from the address the
+/// worker expects of them, each with the time it last asked: the ones the
+/// worker goes on advertising to.
+#[map(name = "VIRTAX_ASKED6")]
+static ASKED6: HashMap<Address, u64> = HashMap::pinned(most::NETS, 0);
+
 #[map(name = "VIRTAX_CONFIG")]
 static CONFIG: Array<Config> = Array::pinned(1, 0);
 
@@ -290,7 +295,9 @@ pub fn config() -> Option<&'static Config> {
 /// What the programs that carry IPv6 are told; none while machines have no
 /// IPv6, as on a worker given no prefix.
 pub fn config6() -> Option<&'static Config6> {
-    CONFIG6.get(0).filter(|config| config.flags & flags6::ON != 0)
+    CONFIG6
+        .get(0)
+        .filter(|config| config.flags & flags6::ON != 0)
 }
 
 pub fn net(address: Address) -> Option<Net> {
@@ -782,6 +789,19 @@ pub fn seen(address: Address) {
         Some(at) => unsafe { at.write_volatile(now) },
         None => {
             let _ = SEEN.insert(&address, &now, u64::from(BPF_ANY));
+        }
+    }
+}
+
+/// Notes that the device at `address` asked for a router over IPv6, now.
+pub fn asked6(address: Address) {
+    // SAFETY: bpf_ktime_get_ns has no preconditions.
+    let now = unsafe { bpf_ktime_get_ns() };
+    match ASKED6.get_ptr_mut(&address) {
+        // SAFETY: as in seen.
+        Some(at) => unsafe { at.write_volatile(now) },
+        None => {
+            let _ = ASKED6.insert(&address, &now, u64::from(BPF_ANY));
         }
     }
 }

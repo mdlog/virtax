@@ -3,12 +3,17 @@ use core::mem::size_of;
 use aya_ebpf::EbpfContext;
 use aya_ebpf::bindings::__sk_buff;
 use aya_ebpf::programs::TcContext;
+use virtax_network_maps::v6::Address6;
 use virtax_network_maps::{Address, FlowKey, Hardware, protocol};
 
 pub const IPV4: [u8; 2] = [0x08, 0x00];
 pub const ARP: [u8; 2] = [0x08, 0x06];
 
 pub const ETHERNET: usize = size_of::<Ethernet>();
+/// Where what an IPv6 packet carries is taken to start: right after its
+/// fixed header. No extension header is walked, so a packet with one is
+/// judged as carrying that header and never as what lies behind it.
+pub const CARRIED6: usize = ETHERNET + size_of::<Ipv6>();
 const LONGEST_IPV4: usize = 60;
 const HEADERS: usize = ETHERNET + LONGEST_IPV4 + size_of::<Tcp>();
 const FRAGMENT_OFFSET: u16 = 0x1fff;
@@ -32,6 +37,46 @@ pub struct Ipv4 {
     pub checksum: [u8; 2],
     pub source: Address,
     pub destination: Address,
+}
+
+#[repr(C)]
+pub struct Ipv6 {
+    /// The version, then the traffic class and the flow label.
+    pub version: [u8; 4],
+    pub length: [u8; 2],
+    pub next: u8,
+    pub hop_limit: u8,
+    pub source: Address6,
+    pub destination: Address6,
+}
+
+impl Ipv6 {
+    /// How many bytes the packet says it carries after this header.
+    pub fn carried(&self) -> usize {
+        usize::from(u16::from_be_bytes(self.length))
+    }
+}
+
+#[repr(C)]
+pub struct Icmp6 {
+    pub kind: u8,
+    pub code: u8,
+    pub checksum: [u8; 2],
+}
+
+/// A router solicitation before its options.
+#[repr(C)]
+pub struct RouterSolicitation {
+    pub icmp: Icmp6,
+    pub reserved: [u8; 4],
+}
+
+/// A neighbour solicitation before its options.
+#[repr(C)]
+pub struct NeighbourSolicitation {
+    pub icmp: Icmp6,
+    pub reserved: [u8; 4],
+    pub target: Address6,
 }
 
 #[repr(C)]
@@ -61,6 +106,10 @@ mod sealed {
 impl sealed::Header for Ethernet {}
 impl sealed::Header for Ipv4 {}
 impl sealed::Header for Arp {}
+impl sealed::Header for Ipv6 {}
+impl sealed::Header for Icmp6 {}
+impl sealed::Header for RouterSolicitation {}
+impl sealed::Header for NeighbourSolicitation {}
 impl sealed::Header for Ports {}
 impl sealed::Header for Tcp {}
 
@@ -119,6 +168,25 @@ impl Frame {
             ip,
             transport: ETHERNET + length,
         })
+    }
+
+    /// The IPv6 header of a frame that says it carries IPv6, when the header
+    /// says so too.
+    pub fn ipv6(self) -> Option<&'static mut Ipv6> {
+        let ip: &'static mut Ipv6 = self.header(ETHERNET)?;
+        (ip.version[0] >> 4 == 6).then_some(ip)
+    }
+
+    pub fn icmp6(self) -> Option<&'static mut Icmp6> {
+        self.header(CARRIED6)
+    }
+
+    pub fn router_solicitation(self) -> Option<&'static mut RouterSolicitation> {
+        self.header(CARRIED6)
+    }
+
+    pub fn neighbour_solicitation(self) -> Option<&'static mut NeighbourSolicitation> {
+        self.header(CARRIED6)
     }
 
     fn header<T: sealed::Header>(self, offset: usize) -> Option<&'static mut T> {

@@ -25,6 +25,7 @@ mod machine;
 mod machine6;
 mod maps;
 mod names;
+mod ndp;
 mod nodes;
 mod packet;
 mod wrap;
