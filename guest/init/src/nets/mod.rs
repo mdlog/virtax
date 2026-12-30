@@ -563,7 +563,27 @@ fn apply(
         addresses_used_at_once(&interface.name);
     }
     netlink.link(index, true)?;
+    if changed {
+        up_at_once(netlink, interface);
+    }
     route(netlink, net, was, index, way)
+}
+
+/// Has the kernel take `interface` as up at once, after init took it down,
+/// set it and brought it up again.
+///
+/// The kernel's link watch acts on links' coming up and going down at most
+/// once a second. When it has just acted on this one's going down, its
+/// coming up waits out that second: packets pass meanwhile, but the
+/// interface is not yet up as the kernel tells it, and IPv6 gives it no
+/// address until it is. Asked for the one link, the kernel acts on what it
+/// left for it before it answers, so init asks. An older kernel only
+/// answers, and the second is waited as before; a failure is logged and no
+/// more, for the same reason.
+fn up_at_once(netlink: &mut Netlink, interface: &Interface) {
+    if let Err(error) = netlink.caught_up(interface.index) {
+        tracing::warn!(interface = %interface.name, %error, "cannot ask the kernel for the net's link; its IPv6 may start a second late");
+    }
 }
 
 /// The settings of an interface's IPv6 by which the kernel waits before it
@@ -1788,6 +1808,74 @@ mod tests {
         assert!(
             passes_inside_a_namespace_of_its_own(
                 "nets::tests::inside_a_net_whose_interface_has_no_ipv6_is_set_all_the_same"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    /// Whether this kernel acts on what a link left for its link watch when
+    /// it is asked for that link: Linux 6.8 on.
+    fn a_link_asked_for_is_caught_up() -> bool {
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let mut numbers = release
+            .split(|letter: char| !letter.is_ascii_digit())
+            .map(|number| number.parse::<u32>().unwrap_or(0));
+        (numbers.next(), numbers.next()) >= (Some(6), Some(8))
+    }
+
+    /// `name` as a listing of every link shows it, which asks for no link
+    /// alone and so leaves the link watch as it is.
+    fn listed(name: &str) -> String {
+        shown(&["-o", "link"])
+            .lines()
+            .find(|line| line.contains(&format!(" {name}: ")))
+            .unwrap_or_else(|| panic!("{name} is not listed"))
+            .to_owned()
+    }
+
+    /// A dummy stands in for a virtio net, which gets its carrier as it is
+    /// brought up: here the test gives it, while the link is down and the
+    /// link watch has just acted, so that the kernel leaves the link's
+    /// coming up for a second later. Init has it up at once all the same.
+    #[test]
+    #[ignore = "run inside a net namespace of its own by a_net_s_link_is_up_at_once_though_the_link_watch_has_just_acted_in_a_namespace_of_its_own"]
+    fn inside_a_net_s_link_is_up_at_once_though_the_link_watch_has_just_acted() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
+        let mac = mac("10.64.0.2".parse().unwrap())
+            .map(|byte| format!("{byte:02x}"))
+            .join(":");
+        ip("link add own0 type dummy");
+        ip(&format!("link set own0 address {mac}"));
+        ip("link set own0 up");
+        // Once the link is listed as down the link watch has just acted,
+        // and acts on nothing more for a second.
+        ip("link set own0 carrier off");
+        let began = Instant::now();
+        while !listed("own0").contains("state DOWN") {
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "the link watch never acted: {}",
+                listed("own0")
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ip("link set own0 down");
+        ip("link set own0 carrier on");
+
+        let mut known = Known::taking(&["dummy"], Duration::ZERO);
+        known.set(&[main_net()]).expect("the net is set");
+        let link = listed("own0");
+        assert!(link.contains(",UP") && link.contains("mtu 1400"), "{link}");
+        if a_link_asked_for_is_caught_up() {
+            assert!(link.contains("state UP"), "{link}");
+        }
+    }
+
+    #[test]
+    fn a_net_s_link_is_up_at_once_though_the_link_watch_has_just_acted_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_a_net_s_link_is_up_at_once_though_the_link_watch_has_just_acted"
             ),
             "the test failed inside a namespace of its own"
         );
