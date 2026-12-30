@@ -2311,3 +2311,126 @@ fn a_wrapped_frame_cut_short_is_dropped_as_short() {
         NEIGHBOURS_TAP,
     );
 }
+
+/// The tests named, each with its name: one renamed or removed is one this
+/// no longer compiles with.
+macro_rules! shown_by {
+    ($($test:ident),+ $(,)?) => {
+        &[$((stringify!($test), $test as fn())),+]
+    };
+}
+
+/// A property and the tests that show it.
+type Shown = (&'static str, &'static [(&'static str, fn())]);
+
+/// What keeps the machines apart over IPv6, and where each is shown.
+const ISOLATION: &[Shown] = &[
+    (
+        "A machine sends only from its own address, on its link and beyond it",
+        shown_by![
+            a_source_that_is_not_the_machines_own_address_is_dropped,
+            a_solicitation_in_another_machines_name_is_dropped,
+            a_router_is_asked_for_only_from_the_machines_own_link_local_address,
+            a_frame_from_a_device_that_is_no_machines_tap_is_dropped,
+        ],
+    ),
+    (
+        "A machine reaches no machine of another network, here or on another worker",
+        shown_by![
+            a_machine_of_another_network_is_not_reached,
+            a_machine_of_another_network_is_not_reached_from_elsewhere,
+        ],
+    ),
+    (
+        "No machine is a router to its neighbours",
+        shown_by![
+            a_machine_is_no_router_and_speaks_for_no_neighbour,
+            what_a_machine_sends_to_a_group_reaches_nobody,
+        ],
+    ),
+    (
+        "No machine answers for another's address, nor learns which addresses are taken",
+        shown_by![
+            a_machine_is_no_router_and_speaks_for_no_neighbour,
+            the_gateway_answers_for_every_other_address_under_the_prefix,
+            a_machine_trying_an_address_is_never_answered,
+            a_solicitation_hidden_behind_an_extension_header_is_not_answered,
+        ],
+    ),
+    (
+        "A machine reaches no address of the host, and no node on the outside card's link",
+        shown_by![
+            a_machine_reaches_no_address_of_the_host,
+            a_machine_reaches_no_neighbour_on_the_outside_cards_own_link,
+            what_is_never_outside_does_not_go_into_the_host,
+            what_the_host_would_send_another_way_does_not_leave,
+            what_the_host_has_no_route_for_does_not_leave,
+            nothing_leaves_a_host_that_does_not_forward_what_the_machines_send,
+            nothing_leaves_a_worker_with_no_outside_card,
+        ],
+    ),
+    (
+        "A machine opens nothing to the worker at the gateway's address",
+        shown_by![a_machine_sends_the_gateway_nothing_but_the_answer_to_an_echo],
+    ),
+    (
+        "A net's egress rules decide what leaves, and a rule for IPv4 addresses lets out nothing",
+        shown_by![
+            a_net_let_out_nothing_sends_nothing_to_the_outside,
+            a_rule_for_every_address_decides_what_leaves_over_ipv6,
+            a_rule_for_icmp_is_one_for_icmpv6,
+            a_rule_for_some_addresses_says_nothing_of_ipv6,
+            under_rules_a_packet_whose_ports_cannot_be_read_does_not_leave,
+        ],
+    ),
+    (
+        "Nothing from the host's side bears a machine's address, and the host reaches only machines here",
+        shown_by![
+            a_machines_address_from_the_hosts_side_is_no_machines,
+            the_host_reaches_no_machine_on_another_worker,
+            what_the_host_sends_to_no_machine_has_no_route,
+        ],
+    ),
+    (
+        "Only what a worker wrapped is taken from the tunnel",
+        shown_by![
+            what_no_worker_wrapped_is_not_taken,
+            what_no_tunnel_carried_is_not_taken,
+        ],
+    ),
+    (
+        "Only what was wrapped as from a machine for a machine is taken",
+        shown_by![
+            only_what_was_wrapped_as_between_machines_is_taken,
+            what_is_not_from_a_machine_for_a_machine_has_no_route_from_elsewhere,
+        ],
+    ),
+    (
+        "A packet is sent on once, and never round",
+        shown_by![
+            a_packet_for_a_machine_that_moved_is_sent_on_once,
+            a_packet_whose_hop_limit_ran_out_goes_no_further,
+        ],
+    ),
+    (
+        "With IPv6 off, and for every frame that is not IPv6, the programs before decide as they did",
+        shown_by![
+            with_ipv6_off_every_frame_is_passed_on,
+            what_is_not_ipv6_is_passed_on_by_each_program,
+        ],
+    ),
+];
+
+/// Prints [`ISOLATION`] as a table (`v6 isolation --nocapture`, as any
+/// user): what a reader of the programs asks first, and the tests to read
+/// for each answer.
+#[test]
+fn every_isolation_property_names_the_tests_that_show_it() {
+    println!("| Over IPv6 | Shown by |");
+    println!("| - | - |");
+    for (property, tests) in ISOLATION {
+        assert!(!tests.is_empty(), "{property}: shown by no test");
+        let names: Vec<String> = tests.iter().map(|(name, _)| format!("`{name}`")).collect();
+        println!("| {property} | {} |", names.join(", "));
+    }
+}
