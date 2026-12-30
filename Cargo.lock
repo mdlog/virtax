@@ -6283,6 +6283,7 @@ dependencies = [
  "virtax-init-proto",
  "virtax-machine",
  "virtax-network",
+ "virtax-network-maps",
  "virtax-program",
  "virtax-storage",
  "virtax-vmm",
