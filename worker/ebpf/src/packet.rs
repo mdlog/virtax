@@ -189,6 +189,13 @@ impl Frame {
         self.header(CARRIED6)
     }
 
+    /// The ports of the TCP segment or UDP datagram an IPv6 packet carries
+    /// right after its header, for a packet whose header says it carries
+    /// one.
+    pub fn ports6(self) -> Option<Ports> {
+        self.header::<Ports>(CARRIED6).map(|ports| *ports)
+    }
+
     fn header<T: sealed::Header>(self, offset: usize) -> Option<&'static mut T> {
         let at = self.start + offset;
         if at + size_of::<T>() > self.end {
