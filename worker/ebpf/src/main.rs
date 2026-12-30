@@ -81,6 +81,20 @@ pub fn from_other_hosts(ctx: TcContext) -> i32 {
     }
 }
 
+/// The program in front of [`from_other_hosts`] where the tunnel lets in what
+/// other workers wrapped: it delivers the IPv6 a machine elsewhere sent to a
+/// machine here and passes every other frame on untouched.
+#[classifier]
+pub fn from_other_hosts_v6(ctx: TcContext) -> i32 {
+    if !packet::is_ipv6(&ctx) {
+        return TCX_NEXT;
+    }
+    match (maps::config(), maps::config6()) {
+        (Some(config), Some(config6)) => machine6::from_other_hosts(&ctx, config, config6),
+        _ => TCX_NEXT,
+    }
+}
+
 #[classifier]
 pub fn from_the_fabric(ctx: TcContext) -> i32 {
     match maps::config() {
@@ -104,6 +118,20 @@ pub fn from_this_host(ctx: TcContext) -> i32 {
     match maps::config() {
         Some(config) => from_this_host::from_this_host(&ctx, config),
         None => not_configured(),
+    }
+}
+
+/// The program in front of [`from_this_host`] where the worker's device lets
+/// out what the host sends or routes to a machine over IPv6; every other
+/// frame is passed on untouched.
+#[classifier]
+pub fn from_this_host_v6(ctx: TcContext) -> i32 {
+    if !packet::is_ipv6(&ctx) {
+        return TCX_NEXT;
+    }
+    match (maps::config(), maps::config6()) {
+        (Some(config), Some(config6)) => machine6::from_this_host(&ctx, config, config6),
+        _ => TCX_NEXT,
     }
 }
 

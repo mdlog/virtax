@@ -447,6 +447,13 @@ pub mod names {
     /// On a worker: the one [`Config6`](super::Config6), all zero while
     /// machines have no IPv6.
     pub const CONFIG6: &str = "VIRTAX_CONFIG6";
+    /// On a worker: the devices that asked for a router over IPv6 from the
+    /// link-local address the worker expects of them, each with the time of
+    /// its last asking by the kernel's clock. They are the ones whose guests
+    /// make the address the programs let through, so the ones the worker
+    /// goes on advertising to; a guest that makes another address never
+    /// hears of a router and stays on IPv4.
+    pub const ASKED6: &str = "VIRTAX_ASKED6";
     pub const SINGLE_NODE_CONFIG: &str = "VIRTAX_SINGLE_NODE_CONFIG";
     pub const SINGLE_NODE_PORTS: &str = "VIRTAX_SINGLE_NODE_PORTS";
     pub const NETS: &str = "VIRTAX_NETS";
