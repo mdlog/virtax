@@ -109,6 +109,13 @@ outside = "eth0"
 # the host's own IPv6 address.
 # ipv6_prefix = "fd5a:172b:1::/64"
 
+# Optional: blocks of IPv6 addresses no machine reaches by way of the internet
+# card. A machine never reaches the host's own addresses, nor the link (the /64)
+# of an address the card holds; whatever else the host reaches through its
+# router a machine reaches too, as the host itself. So name here your own
+# networks that lie behind the router.
+# ipv6_never = ["2001:db8:aa::/48"]
+
 # Optional: how many times its memory the host may promise to machines, or
 # "disabled" (when left out, 2.0 with put_away and 1.0 without: without it,
 # nothing gives back what a machine wrote).

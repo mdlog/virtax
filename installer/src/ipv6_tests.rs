@@ -1,6 +1,6 @@
-//! Machines' IPv6 in the cluster file: a worker's `ipv6_prefix`, `ipv6_outside` and `ipv6_card`, said once under
-//! `[cluster.worker]` or by the worker itself, reach the worker's arguments, and only under a prefix: a cluster
-//! file without the keys is rendered as it always was.
+//! Machines' IPv6 in the cluster file: a worker's `ipv6_prefix`, `ipv6_outside`, `ipv6_card` and `ipv6_never`,
+//! said once under `[cluster.worker]` or by the worker itself, reach the worker's arguments, and only under a
+//! prefix: a cluster file without the keys is rendered as it always was.
 
 use tempfile::TempDir;
 
@@ -262,6 +262,7 @@ fn a_prefix_needs_a_card_and_a_key_that_says_nothing_without_a_prefix_is_refused
     for (key, said) in [
         ("ipv6_outside", "ipv6_outside = \"direct\"\n"),
         ("ipv6_card", "ipv6_card = \"eth1\"\n"),
+        ("ipv6_never", "ipv6_never = [\"2001:db8:aa::/48\"]\n"),
     ] {
         assert_eq!(
             refusal(&starter_saying(said)),
@@ -309,6 +310,134 @@ fn every_worker_has_the_same_prefix_or_none_has() {
     ClusterSpec::parse(&two_workers("outside = \"eth0\"", ["", ""])).expect("no worker has one");
 }
 
+/// What the starter shows of the blocks no machine reaches, commented.
+const NEVER_SHOWN: &str = "# ipv6_never = [\"2001:db8:aa::/48\", \"fd12:3456:789a::/48\"]\n";
+
+#[test]
+fn each_block_no_machine_reaches_is_one_argument_after_the_others_for_ipv6() {
+    let said = starter_saying("ipv6_prefix = \"fd5a:172b:1::/64\"\n")
+        .replacen("# ipv6_card = \"eth1\"", "ipv6_card = \"eth1\"", 1)
+        .replacen(
+            NEVER_SHOWN,
+            "ipv6_never = [\"2001:DB8:AA:0::/48\", \"fd12:3456:789a::/48\", \"::/0\", \"2001:db8::1/128\"]\n",
+            1,
+        );
+    assert_eq!(
+        arguments(&said),
+        [
+            "VIRTAX_WORKER_ARGS=\"--outside eth0 --ipv6-prefix fd5a:172b:1::/64 --ipv6-card eth1 --ipv6-never 2001:db8:aa::/48 --ipv6-never fd12:3456:789a::/48 --ipv6-never ::/0 --ipv6-never 2001:db8::1/128\"\n"
+        ],
+        "each block as an address and a length are written, however the file writes them"
+    );
+    assert_eq!(
+        arguments(&starter_saying(
+            "ipv6_prefix = \"fd5a:172b:1::/64\"\nipv6_never = []\n"
+        )),
+        ["VIRTAX_WORKER_ARGS=\"--outside eth0 --ipv6-prefix fd5a:172b:1::/64\"\n"],
+        "no block named is no argument"
+    );
+}
+
+#[test]
+fn the_blocks_said_once_reach_every_worker_and_every_worker_has_the_same() {
+    let shared = "outside = \"eth0\"\nipv6_prefix = \"fd5a:172b:1::/64\"\nipv6_never = [\"2001:db8:aa::/48\", \"2001:db8:bb::/48\"]";
+    assert_eq!(
+        arguments(&two_workers(shared, ["", ""])),
+        ["VIRTAX_WORKER_ARGS=\"--outside eth0 --ipv6-prefix fd5a:172b:1::/64 --ipv6-never 2001:db8:aa::/48 --ipv6-never 2001:db8:bb::/48\"\n";
+            2]
+    );
+    // A machine moves between workers: it is kept from the same blocks on each.
+    let own =
+        |never: &str| format!("outside = \"eth0\"\nipv6_prefix = \"fd5a:172b:1::/64\"\n{never}");
+    assert_eq!(
+        refusal(&two_workers(
+            "",
+            [
+                &own("ipv6_never = [\"2001:db8:bb::/48\", \"2001:db8:aa::/48\"]"),
+                &own("ipv6_never = [\"2001:db8:aa::/48\"]"),
+            ]
+        )),
+        "worker 'worker-0' sets ipv6_never = [\"2001:db8:aa::/48\", \"2001:db8:bb::/48\"] and worker 'worker-1' sets ipv6_never = [\"2001:db8:aa::/48\"]: every worker of a cluster keeps its machines from the same blocks, since a machine moves between workers and would reach on one what another refuses it; say it once for every worker under [cluster.worker]"
+    );
+    let refused = refusal(&two_workers(
+        "",
+        [&own("ipv6_never = [\"2001:db8:aa::/48\"]"), &own("")],
+    ));
+    assert!(
+        refused.contains("and worker 'worker-1' sets ipv6_never = []: every worker of a cluster"),
+        "{refused}"
+    );
+    // The same blocks in another order, or one of them written twice, are the same blocks.
+    ClusterSpec::parse(&two_workers(
+        "",
+        [
+            &own("ipv6_never = [\"2001:db8:bb::/48\", \"2001:db8:aa::/48\"]"),
+            &own(
+                "ipv6_never = [\"2001:db8:aa::/48\", \"2001:db8:bb:0::/48\", \"2001:db8:aa::/48\"]",
+            ),
+        ],
+    ))
+    .expect("the same blocks, written two ways");
+}
+
+#[test]
+fn a_block_that_is_not_an_address_and_a_length_with_nothing_set_after_it_is_refused_in_words() {
+    for (said, why) in [
+        ("2001:db8:aa::", "which has no length"),
+        ("10.64.0.0/10", "whose address is not an IPv6 address"),
+        ("2001:db8:aa::g/48", "whose address is not an IPv6 address"),
+        (
+            "2001:db8:aa::/129",
+            "whose length is not a number up to 128",
+        ),
+        (
+            "2001:db8:aa::/48/48",
+            "whose length is not a number up to 128",
+        ),
+        ("2001:db8:aa::/", "whose length is not a number up to 128"),
+        (
+            "fd00:ec2::254/32",
+            "which has bits set after its first 32 (it is an address in fd00:ec2::/32)",
+        ),
+        (
+            "2001:db8:ab::/47",
+            "which has bits set after its first 47 (it is an address in 2001:db8:aa::/47)",
+        ),
+        (
+            "8000::/0",
+            "which has bits set after its first 0 (it is an address in ::/0)",
+        ),
+    ] {
+        let refused = refusal(&starter_saying(&format!(
+            "ipv6_prefix = \"fd5a:172b:1::/64\"\nipv6_never = [\"2001:db8:bb::/48\", {said:?}]\n"
+        )));
+        assert!(
+            refused.contains(&format!("a worker's ipv6_never names {said:?}, {why}"))
+                && refused.contains("such as \"2001:db8:aa::/48\""),
+            "{said}: {refused}"
+        );
+    }
+}
+
+#[test]
+fn more_blocks_than_a_worker_keeps_are_refused_and_as_many_are_given() {
+    let naming = |blocks: usize| {
+        let blocks: Vec<String> = (0..blocks)
+            .map(|block| format!("\"2001:db8:{block:x}::/48\""))
+            .collect();
+        starter_saying(&format!(
+            "ipv6_prefix = \"fd5a:172b:1::/64\"\nipv6_never = [{}]\n",
+            blocks.join(", ")
+        ))
+    };
+    assert_eq!(
+        refusal(&naming(256)),
+        "worker 'worker-0' names 256 blocks in ipv6_never, and a worker keeps at most 255: one given more does not start; name fewer, wider blocks"
+    );
+    let given = arguments(&naming(255));
+    assert_eq!(given[0].matches("--ipv6-never ").count(), 255);
+}
+
 /// A worker of a release before does not start with an argument it does not know, so the key is one of those a
 /// release must say it knows: the release build says so, and a cluster file without the key asks nothing.
 #[test]
@@ -333,6 +462,19 @@ fn a_release_that_does_not_say_it_knows_ipv6_prefix_is_refused_while_a_worker_se
         include_str!("../../release/manifest").contains(&format!("\"{IPV6_PREFIX}\"")),
         "the release build writes the key into its manifest"
     );
+    // The blocks no machine reaches are said only under a prefix, and came with it: a release that knows the
+    // prefix knows them, and nothing more is asked of one.
+    let spec = ClusterSpec::parse(&starter_saying(
+        "ipv6_prefix = \"fd5a:172b:1::/64\"\nipv6_never = [\"2001:db8:aa::/48\"]\n",
+    ))
+    .expect("the cluster file may name blocks");
+    assert_eq!(
+        strict_keys(&spec)
+            .iter()
+            .map(|key| key.knows)
+            .collect::<Vec<_>>(),
+        [IPV6_PREFIX]
+    );
 }
 
 #[test]
@@ -347,6 +489,16 @@ fn both_starters_show_the_keys_and_read_with_them_said() {
         ],
         "the worker's own card wins"
     );
+    assert!(
+        EXAMPLE.contains(NEVER_SHOWN),
+        "the starter shows the blocks"
+    );
+    assert_eq!(
+        arguments(&full.replacen(NEVER_SHOWN, &NEVER_SHOWN[2..], 1)),
+        [
+            "VIRTAX_WORKER_ARGS=\"--outside eth0 --ipv6-prefix fd5a:172b:1::/64 --ipv6-outside nat --ipv6-card eth2 --ipv6-never 2001:db8:aa::/48 --ipv6-never fd12:3456:789a::/48\"\n"
+        ]
+    );
     let shown = "# ipv6_prefix = \"fd5a:172b:1::/64\"\n";
     assert!(SINGLE_NODE.contains(shown), "the single node's starter");
     let single = SINGLE_NODE.replacen(shown, "ipv6_prefix = \"fd5a:172b:1::/64\"\n", 1);
@@ -354,5 +506,17 @@ fn both_starters_show_the_keys_and_read_with_them_said() {
     assert_eq!(
         spec.worker[0].ipv6_prefix.map(|prefix| prefix.to_string()),
         Some("fd5a:172b:1::/64".to_owned())
+    );
+    let shown = "# ipv6_never = [\"2001:db8:aa::/48\"]\n";
+    assert!(SINGLE_NODE.contains(shown), "the single node's starter");
+    let spec = ClusterSpec::parse(&single.replacen(shown, &shown[2..], 1))
+        .expect("the single node's starter with a block");
+    assert_eq!(
+        spec.worker[0]
+            .ipv6_never
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["2001:db8:aa::/48"]
     );
 }
