@@ -1772,9 +1772,10 @@ fn what_a_machine_sends_to_the_outside_goes_into_the_host() {
         tcp_from_the_sender(far, 443),
         from_the_sender(source, far, v6::UDP, &udp(40000, 53, b"names")),
         from_the_sender(source, far, NO_NEXT_HEADER, &[]),
-        // Another cluster's machines are the outside too.
+        // Another cluster's machines are the outside too, and so is what
+        // is beside a translator's prefix and not under it.
         echo_from_the_sender(address("fd5a:172b:2::aff:fe40:3")),
-        echo_from_the_sender(address("64:ff9b::c000:201")),
+        echo_from_the_sender(address("64:ff9b:2::c000:201")),
     ];
     // The host has not asked for the router's hardware address yet.
     for sent in &outside {
@@ -1940,6 +1941,13 @@ fn what_is_never_outside_does_not_go_into_the_host() {
         v6::UNSPECIFIED,
         address("::ffff:192.0.2.1"),
         address("::192.0.2.1"),
+        // An IPv4 address as a translator takes it, under the prefix every
+        // translator may have and under the one kept for a site's own: the
+        // host's default route would take each out of the card.
+        address("64:ff9b::c000:201"),
+        address("64:ff9b::a00:5"),
+        address("64:ff9b:1::c000:201"),
+        address("64:ff9b:1:abcd::a00:5"),
     ] {
         for sent in [
             echo_from_the_sender(destination),
@@ -1948,6 +1956,34 @@ fn what_is_never_outside_does_not_go_into_the_host() {
             dropped(&kernel.sent_by_the_machine(&sent), reason::NODE);
         }
     }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_rule_for_ipv4_addresses_is_not_walked_around_through_a_translator() {
+    let mut kernel = Kernel::new();
+    // The network lets its machines reach everything but 10.0.0.0/8.
+    kernel.egress(
+        SENDER,
+        rules(&[
+            rule(false, ([10, 0, 0, 0], 8), protocol::ANY, EVERY_PORT),
+            rule(true, EVERYWHERE, protocol::ANY, EVERY_PORT),
+        ]),
+    );
+    // 10.0.0.5 as a translator takes it, under either prefix: the rule for
+    // every address would let it out.
+    for destination in ["64:ff9b::a00:5", "64:ff9b:1::a00:5"] {
+        for sent in [
+            echo_from_the_sender(address(destination)),
+            tcp_from_the_sender(address(destination), 443),
+        ] {
+            let run = kernel.sent_by_the_machine(&sent);
+            dropped(&run, reason::NODE);
+            assert_eq!(run.packet, sent, "a frame dropped is not rewritten");
+        }
+    }
+    let sent = tcp_from_the_sender(address(FAR), 443);
+    into_the_host(&kernel.sent_by_the_machine(&sent), &sent);
 }
 
 #[test]
@@ -2716,6 +2752,7 @@ const ISOLATION: &[Shown] = &[
             a_rule_for_every_address_decides_what_leaves_over_ipv6,
             a_rule_for_icmp_is_one_for_icmpv6,
             a_rule_for_some_addresses_says_nothing_of_ipv6,
+            a_rule_for_ipv4_addresses_is_not_walked_around_through_a_translator,
             under_rules_a_packet_whose_ports_cannot_be_read_does_not_leave,
         ],
     ),
