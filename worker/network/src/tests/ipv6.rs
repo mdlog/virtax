@@ -2,6 +2,8 @@
 //! one given none, or whose kernel refuses a program for it, carries IPv4
 //! as every build before did.
 
+use std::net::Ipv6Addr;
+
 use virtax_network_maps::v6;
 
 use super::*;
@@ -375,5 +377,403 @@ fn remove_takes_every_pin_for_ipv6_away_with_the_rest() {
             .expect("the tap");
         network.remove().expect("remove");
         assert!(!pins.exists(), "{:?}", pinned(&pins));
+    });
+}
+
+fn gateway6() -> Ipv6Addr {
+    Ipv6Addr::from(v6::global(&PREFIX, GATEWAY.octets()))
+}
+
+fn prefix6() -> Ipv6Addr {
+    "fd5a:172b:1::".parse().expect("an address")
+}
+
+fn setting6(device: &str, name: &str) -> String {
+    std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{device}/{name}"))
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+/// A program in the place of nft, which keeps what it is given to load in
+/// `written` and lists what `listed` holds, failing where there is none: a
+/// test reads what the worker wrote, and answers as the host would.
+fn scripted_nft(directory: &Path) -> PathBuf {
+    let program = directory.join("nft");
+    let directory = directory.display();
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = -f ]; then exec cat > {directory}/written; fi\n\
+             exec cat {directory}/listed\n"
+        ),
+    )
+    .expect("a program in the place of nft");
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .expect("runnable");
+    program
+}
+
+/// What `keep` wrote through the program in the place of nft. A program
+/// just written is busy for the instant another thread starts one of its
+/// own: tried again then.
+fn written_by(directory: &Path, keep: impl Fn() -> Result<(), Error>) -> String {
+    for _ in 0..50 {
+        match keep() {
+            Ok(()) => {
+                return std::fs::read_to_string(directory.join("written")).expect("written");
+            }
+            Err(Error::Nft(busy)) if busy.contains("busy") => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    panic!("the program in the place of nft never runs");
+}
+
+const TABLE_BEGINS: &str = "table ip6 virtax-net {\n\
+    \tchain out { type nat hook postrouting priority srcnat; policy accept; }\n\
+    \tchain forward { type filter hook forward priority filter; policy accept; }\n\
+    }\n\
+    flush chain ip6 virtax-net out\n\
+    flush chain ip6 virtax-net forward\n";
+
+const ANSWERS_ALONE: &str = "add rule ip6 virtax-net forward oifname \"virtax-net0\" ct state established,related accept\n\
+    add rule ip6 virtax-net forward oifname \"virtax-net0\" counter drop\n";
+
+#[test]
+fn the_table_for_ipv6_translates_what_machines_send_out_by_the_card_and_lets_only_answers_in() {
+    let made = tempfile::tempdir().expect("a directory");
+    crate::outside::NFT.with(|nft| *nft.borrow_mut() = Some(scripted_nft(made.path())));
+    let nat = Ipv6 {
+        prefix: PREFIX,
+        outside: Ipv6Outside::Nat,
+        card: Some("eth0".parse().expect("a card")),
+    };
+    assert_eq!(
+        written_by(made.path(), || crate::outside::keep6(&nat, DEVICE)),
+        format!(
+            "{TABLE_BEGINS}add rule ip6 virtax-net out iifname \"virtax-net0\" oifname \"eth0\" ip6 saddr fd5a:172b:1::/64 masquerade\n{ANSWERS_ALONE}"
+        )
+    );
+    // With no card nothing leaves, so nothing is translated: the machines
+    // are still let nothing in that they did not ask for.
+    let cardless = Ipv6 {
+        card: None,
+        ..nat.clone()
+    };
+    assert_eq!(
+        written_by(made.path(), || crate::outside::keep6(&cardless, DEVICE)),
+        format!("{TABLE_BEGINS}{ANSWERS_ALONE}")
+    );
+    crate::outside::NFT.with(|nft| *nft.borrow_mut() = None);
+}
+
+#[test]
+fn the_table_for_ipv6_is_held_only_as_it_was_written() {
+    let made = tempfile::tempdir().expect("a directory");
+    crate::outside::NFT.with(|nft| *nft.borrow_mut() = Some(scripted_nft(made.path())));
+    let nat = Ipv6 {
+        prefix: PREFIX,
+        outside: Ipv6Outside::Nat,
+        card: Some("eth0".parse().expect("a card")),
+    };
+    let held = |listed: Option<&str>| {
+        let path = made.path().join("listed");
+        match listed {
+            Some(listed) => std::fs::write(&path, listed).expect("listed"),
+            None => drop(std::fs::remove_file(&path)),
+        }
+        (0..50)
+            .find_map(|_| match crate::outside::holds6(&nat, DEVICE) {
+                Ok(held) => Some(held),
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    None
+                }
+            })
+            .expect("the program in the place of nft runs")
+    };
+    let out = "\tchain out {\n\t\ttype nat hook postrouting priority 100; policy accept;\n\t\tiifname \"virtax-net0\" oifname \"eth0\" ip6 saddr fd5a:172b:1::/64 masquerade\n\t}\n";
+    let accept = "\t\toifname \"virtax-net0\" ct state established,related accept\n";
+    let drop = "\t\toifname \"virtax-net0\" counter packets 12 bytes 960 drop\n";
+    let forward = |rules: &str| {
+        format!(
+            "\tchain forward {{\n\t\ttype filter hook forward priority 0; policy accept;\n{rules}\t}}\n"
+        )
+    };
+    let table = |chains: &str| format!("table ip6 virtax-net {{\n{chains}}}\n");
+    let whole = table(&format!("{out}\n{}", forward(&format!("{accept}{drop}"))));
+    assert!(held(Some(&whole)), "{whole}");
+    assert!(!held(None), "no table");
+    assert!(!held(Some(&table(&format!("{out}\n{}", forward(accept))))));
+    assert!(!held(Some(&table(&format!("{out}\n{}", forward(drop))))));
+    assert!(!held(Some(&table(&forward(&format!("{accept}{drop}"))))));
+    assert!(
+        !held(Some(&whole.replace("\"eth0\"", "\"eth1\""))),
+        "another card's"
+    );
+    crate::outside::NFT.with(|nft| *nft.borrow_mut() = None);
+}
+
+#[test]
+fn a_router_the_kernel_heard_of_itself_is_lost_to_forwarding_unless_its_device_still_hears() {
+    // As /proc/net/ipv6_route gives them: a router heard of by the kernel
+    // on enp0s2 and on eth2, one a program of the host's wrote on eth1,
+    // and the route of a prefix an advertisement gave.
+    let routes = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000002 00000400 00000001 00000000 00450003   enp0s2\n\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000064 00000001 00000000 00000003     eth1\n\
+fec00000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00440001   enp0s2\n\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000009 00000400 00000001 00000000 00450003     eth2\n";
+    let lost = |enp0s2: &'static str| {
+        system::routers_lost_to_forwarding(routes, |device| match device {
+            "enp0s2" => Some(enp0s2.to_owned()),
+            "eth2" => Some("2".to_owned()),
+            _ => Some("1".to_owned()),
+        })
+    };
+    assert_eq!(lost("1"), BTreeSet::from(["enp0s2".to_owned()]));
+    assert_eq!(lost("0"), BTreeSet::from(["enp0s2".to_owned()]));
+    assert!(
+        lost("2").is_empty(),
+        "it hears its router while it forwards"
+    );
+    assert!(system::routers_lost_to_forwarding("", |_| None).is_empty());
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_ipv6_address_and_a_route_with_its_largest_packet_are_added_listed_and_removed() {
+    isolated("ipv6-netlink", |_| {
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink.make_pair("vx-six-a", "vx-six-b").expect("a pair");
+        let index = system::index("vx-six-a").expect("the device");
+        netlink.set(index, Change::Up).expect("up");
+        let address = gateway6();
+        netlink.add_address6(index, address).expect("added");
+        netlink.add_address6(index, address).expect("added again");
+        assert_eq!(netlink.addresses6(index).expect("addresses"), [address]);
+        netlink
+            .add_route6(index, prefix6(), 64, 1450)
+            .expect("routed");
+        netlink
+            .add_route6(index, prefix6(), 64, 1450)
+            .expect("routed again");
+        assert_eq!(netlink.routes6(index).expect("routes"), [(prefix6(), 64)]);
+        let shown = std::process::Command::new("ip")
+            .args(["-6", "route", "show", "dev", "vx-six-a", "proto", "157"])
+            .output()
+            .expect("ip runs");
+        let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+        assert!(
+            shown.contains("fd5a:172b:1::/64") && shown.contains("mtu 1450"),
+            "{shown}"
+        );
+        netlink
+            .remove_route6(index, prefix6(), 64)
+            .expect("unrouted");
+        assert!(netlink.routes6(index).expect("routes").is_empty());
+        netlink.remove_address6(index, address).expect("removed");
+        assert!(netlink.addresses6(index).expect("addresses").is_empty());
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_worker_given_a_prefix_sets_the_host_up_to_carry_ipv6_to_its_machines_and_out_by_the_card() {
+    isolated("ipv6-host", |settings| {
+        let pins = settings.pins.clone();
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink
+            .make_pair("vx-six-out", "vx-six-outp")
+            .expect("a card");
+        let settings = with_ipv6(&settings, Ipv6Outside::Nat, Some("vx-six-out"));
+        let mut network = Network::open(settings.clone()).expect("the network opens");
+        let tunnel = system::index(TUNNEL).expect("the tunnel");
+        let device = system::index(DEVICE).expect("the device");
+        let first = [
+            (tunnel, TcAttachType::Ingress, "from_other_hosts"),
+            (device, TcAttachType::Egress, "from_this_host"),
+        ];
+        for (index, hook, name) in first {
+            assert_eq!(
+                attached(index, hook),
+                [kernel_name(&format!("{name}_v6")), kernel_name(name)]
+            );
+            assert!(pins.join(format!("{name}_v6")).exists(), "{name}_v6");
+        }
+        assert_eq!(
+            network.netlink.addresses6(device).expect("addresses"),
+            [gateway6()]
+        );
+        assert_eq!(
+            network.netlink.routes6(device).expect("routes"),
+            [(prefix6(), 64)]
+        );
+        assert_eq!(setting6(DEVICE, "forwarding"), "1");
+        if Path::new("/proc/sys/net/ipv6/conf/all/force_forwarding").exists() {
+            assert_eq!(setting6(DEVICE, "force_forwarding"), "1");
+            assert_eq!(setting6("vx-six-out", "force_forwarding"), "1");
+        }
+        assert_eq!(
+            setting6("vx-six-out", "forwarding"),
+            "0",
+            "the card's own, which nothing asks for where it answers no neighbour"
+        );
+        let listed = nft(&["list", "table", "ip6", "virtax-net"]).expect("the table");
+        assert!(
+            listed.contains("oifname \"vx-six-out\" ip6 saddr fd5a:172b:1::/64 masquerade"),
+            "{listed}"
+        );
+        let written = network.ipv6_written().expect("written");
+        assert!(crate::ipv6_holds(&written).expect("read back"), "{listed}");
+        // An apply keeps what is there, and puts back what was taken away.
+        network
+            .netlink
+            .remove_route6(device, prefix6(), 64)
+            .expect("taken away behind the worker");
+        network.apply(&Routes::default()).expect("applied");
+        assert_eq!(
+            network.netlink.routes6(device).expect("routes"),
+            [(prefix6(), 64)]
+        );
+        // A table wiped behind the worker is found and written again.
+        nft(&["flush", "ruleset"]).expect("wiped");
+        assert!(!crate::ipv6_holds(&written).expect("read back"));
+        network.ipv6_again().expect("written again");
+        assert!(crate::ipv6_holds(&written).expect("read back"));
+        // A restart leaves one link of each, with the programs of the
+        // worker that runs now.
+        let before = programs(&first.map(|(index, hook, _)| (index, hook)));
+        drop(network);
+        let network = Network::open(settings).expect("the network opens again");
+        let after = programs(&first.map(|(index, hook, _)| (index, hook)));
+        assert_eq!(after.len(), 4, "{after:?}");
+        assert!(
+            after.iter().all(|program| !before.contains(program)),
+            "{before:?} then {after:?}"
+        );
+        for (index, hook, name) in first {
+            assert_eq!(
+                attached(index, hook),
+                [kernel_name(&format!("{name}_v6")), kernel_name(name)]
+            );
+        }
+        drop(network);
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_prefix_taken_away_leaves_nothing_of_ipv6_on_the_host() {
+    isolated("ipv6-left", |settings| {
+        let pins = settings.pins.clone();
+        let network =
+            Network::open(with_ipv6(&settings, Ipv6Outside::Nat, None)).expect("the network opens");
+        let tunnel = system::index(TUNNEL).expect("the tunnel");
+        let device = system::index(DEVICE).expect("the device");
+        assert!(nft(&["list", "table", "ip6", "virtax-net"]).is_ok());
+        drop(network);
+        let mut network = Network::open(settings).expect("the network opens with no prefix");
+        assert_eq!(config6(&mut network), NO_IPV6);
+        assert_eq!(
+            attached(tunnel, TcAttachType::Ingress),
+            [kernel_name("from_other_hosts")]
+        );
+        assert_eq!(
+            attached(device, TcAttachType::Egress),
+            [kernel_name("from_this_host")]
+        );
+        for name in ["from_other_hosts_v6", "from_this_host_v6", TAPS6] {
+            assert!(!pins.join(name).exists(), "{name}");
+        }
+        assert!(nft(&["list", "table", "ip6", "virtax-net"]).is_err());
+        assert!(
+            network
+                .netlink
+                .addresses6(device)
+                .expect("addresses")
+                .is_empty()
+        );
+        assert!(network.netlink.routes6(device).expect("routes").is_empty());
+        assert_eq!(
+            network.netlink.addresses(device).expect("addresses"),
+            [GATEWAY],
+            "IPv4 as it was"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_card_made_anew_is_found_by_the_look_and_the_programs_are_told_of_it() {
+    isolated("ipv6-card-anew", |settings| {
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink
+            .make_pair("vx-six-again", "vx-six-againp")
+            .expect("a card");
+        let was = system::index("vx-six-again").expect("the card");
+        let mut network =
+            Network::open(with_ipv6(&settings, Ipv6Outside::Nat, Some("vx-six-again")))
+                .expect("the network opens");
+        assert_eq!(config6(&mut network).outside, was);
+        let written = network.ipv6_written().expect("written");
+        assert!(crate::ipv6_holds(&written).expect("read back"));
+        netlink.remove(was).expect("the card goes");
+        netlink
+            .make_pair("vx-six-again", "vx-six-againp")
+            .expect("the card again");
+        let now = system::index("vx-six-again").expect("the card");
+        assert_ne!(now, was);
+        assert!(!crate::ipv6_holds(&written).expect("read back"));
+        network.ipv6_again().expect("told again");
+        assert_eq!(config6(&mut network).outside, now);
+        let written = network.ipv6_written().expect("written");
+        assert!(crate::ipv6_holds(&written).expect("read back"));
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_hosts_tracking_of_a_connection_over_ipv6_is_forgotten_by_its_address() {
+    isolated("ipv6-forgotten", |_| {
+        if cannot_track() {
+            return;
+        }
+        // A rule that looks at a connection's state has the host track
+        // what passes it.
+        for line in [
+            "add table ip6 vx-six-tracked",
+            "add chain ip6 vx-six-tracked out { type filter hook output priority 0; }",
+            "add rule ip6 vx-six-tracked out ct state new counter",
+        ] {
+            let words: Vec<&str> = line.split(' ').collect();
+            nft(&words).expect("a rule that tracks");
+        }
+        let socket = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).expect("a socket");
+        socket
+            .send_to(b"once", (Ipv6Addr::LOCALHOST, 7000))
+            .expect("sent");
+        let other: Ipv6Addr = "2001:db8::7".parse().expect("an address");
+        assert_eq!(
+            crate::conntrack::forget6(|address| address == other).expect("read"),
+            0,
+            "no connection of another address"
+        );
+        let forgotten =
+            crate::conntrack::forget6(|address| address == Ipv6Addr::LOCALHOST).expect("forgotten");
+        assert!(forgotten >= 1, "{forgotten}");
+        assert_eq!(
+            crate::conntrack::forget6(|address| address == Ipv6Addr::LOCALHOST)
+                .expect("read again"),
+            0,
+            "none is left"
+        );
     });
 }

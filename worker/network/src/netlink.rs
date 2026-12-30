@@ -1,18 +1,18 @@
 use std::collections::BTreeSet;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use netlink_packet_core::{
     NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NetlinkHeader,
     NetlinkMessage, NetlinkPayload,
 };
-use netlink_packet_route::address::{AddressAttribute, AddressMessage};
+use netlink_packet_route::address::{AddressAttribute, AddressFlags, AddressMessage};
 use netlink_packet_route::link::{
     AfSpecInet6, AfSpecUnspec, In6AddrGenMode, InfoData, InfoGeneve, InfoKind, InfoVxlan,
     LinkAttribute, LinkFlags, LinkInfo, LinkMessage,
 };
 use netlink_packet_route::route::{
-    RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType,
+    RouteAddress, RouteAttribute, RouteMessage, RouteMetric, RouteProtocol, RouteScope, RouteType,
 };
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::protocols::NETLINK_ROUTE;
@@ -25,6 +25,7 @@ use crate::Error;
 const OURS: u8 = 157;
 const MAIN: u8 = 254;
 const HOST_PREFIX: u8 = 32;
+const HOST_PREFIX6: u8 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -602,6 +603,158 @@ impl Netlink {
         self.ack(
             || format!("removing the route of {destination}/32"),
             RouteNetlinkMessage::DelRoute(Self::route(index, destination)),
+            0,
+        )
+    }
+
+    /// The IPv6 addresses device `index` has as its own alone (/128): the
+    /// worker's device makes none by itself, so they are the ones it was
+    /// given.
+    pub(crate) fn addresses6(&mut self, index: u32) -> Result<Vec<Ipv6Addr>, Error> {
+        let mut request = AddressMessage::default();
+        request.header.family = AddressFamily::Inet6;
+        let answers = self.dump(
+            "reading IPv6 addresses",
+            RouteNetlinkMessage::GetAddress(request),
+        )?;
+        Ok(answers
+            .into_iter()
+            .filter_map(|answer| match answer {
+                RouteNetlinkMessage::NewAddress(address)
+                    if address.header.index == index
+                        && address.header.prefix_len == HOST_PREFIX6 =>
+                {
+                    address
+                        .attributes
+                        .into_iter()
+                        .find_map(|attribute| match attribute {
+                            AddressAttribute::Address(IpAddr::V6(address)) => Some(address),
+                            _ => None,
+                        })
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
+    fn address6(index: u32, address: Ipv6Addr) -> AddressMessage {
+        let mut message = AddressMessage::default();
+        message.header.family = AddressFamily::Inet6;
+        message.header.prefix_len = HOST_PREFIX6;
+        message.header.index = index;
+        message
+            .attributes
+            .push(AddressAttribute::Local(IpAddr::V6(address)));
+        message
+            .attributes
+            .push(AddressAttribute::Address(IpAddr::V6(address)));
+        message
+    }
+
+    /// Gives device `index` the address, its own at once: no neighbour is
+    /// asked first whether it has it already, since the worker's device has
+    /// none.
+    pub(crate) fn add_address6(&mut self, index: u32, address: Ipv6Addr) -> Result<(), Error> {
+        let mut message = Self::address6(index, address);
+        message
+            .attributes
+            .push(AddressAttribute::Flags(AddressFlags::Nodad));
+        self.ack(
+            || format!("adding {address}/128 to device {index}"),
+            RouteNetlinkMessage::NewAddress(message),
+            NLM_F_CREATE | NLM_F_REPLACE,
+        )
+    }
+
+    pub(crate) fn remove_address6(&mut self, index: u32, address: Ipv6Addr) -> Result<(), Error> {
+        self.ack(
+            || format!("removing {address}/128 from device {index}"),
+            RouteNetlinkMessage::DelAddress(Self::address6(index, address)),
+            0,
+        )
+    }
+
+    /// The IPv6 routes of virtax's own to device `index`, each with its
+    /// prefix length.
+    pub(crate) fn routes6(&mut self, index: u32) -> Result<Vec<(Ipv6Addr, u8)>, Error> {
+        let mut request = RouteMessage::default();
+        request.header.address_family = AddressFamily::Inet6;
+        let answers = self.dump(
+            "reading IPv6 routes",
+            RouteNetlinkMessage::GetRoute(request),
+        )?;
+        Ok(answers
+            .into_iter()
+            .filter_map(|answer| match answer {
+                RouteNetlinkMessage::NewRoute(route)
+                    if route.header.protocol == RouteProtocol::from(OURS)
+                        && route.attributes.contains(&RouteAttribute::Oif(index)) =>
+                {
+                    let length = route.header.destination_prefix_length;
+                    route
+                        .attributes
+                        .into_iter()
+                        .find_map(|attribute| match attribute {
+                            RouteAttribute::Destination(RouteAddress::Inet6(destination)) => {
+                                Some((destination, length))
+                            }
+                            _ => None,
+                        })
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
+    fn route6(index: u32, destination: Ipv6Addr, length: u8) -> RouteMessage {
+        let mut route = RouteMessage::default();
+        route.header.address_family = AddressFamily::Inet6;
+        route.header.destination_prefix_length = length;
+        route.header.table = MAIN;
+        route.header.protocol = RouteProtocol::from(OURS);
+        route.header.scope = RouteScope::Universe;
+        route.header.kind = RouteType::Unicast;
+        route
+            .attributes
+            .push(RouteAttribute::Destination(RouteAddress::Inet6(
+                destination,
+            )));
+        route.attributes.push(RouteAttribute::Oif(index));
+        route
+    }
+
+    /// Routes `destination`/`length` to device `index`, nothing larger than
+    /// `mtu` bytes: the host tells a sender of more that it is too big, as
+    /// the machines' devices take no more.
+    pub(crate) fn add_route6(
+        &mut self,
+        index: u32,
+        destination: Ipv6Addr,
+        length: u8,
+        mtu: u16,
+    ) -> Result<(), Error> {
+        let mut route = Self::route6(index, destination, length);
+        route
+            .attributes
+            .push(RouteAttribute::Metrics(vec![RouteMetric::Mtu(u32::from(
+                mtu,
+            ))]));
+        self.ack(
+            || format!("routing {destination}/{length} to device {index}"),
+            RouteNetlinkMessage::NewRoute(route),
+            NLM_F_CREATE | NLM_F_REPLACE,
+        )
+    }
+
+    pub(crate) fn remove_route6(
+        &mut self,
+        index: u32,
+        destination: Ipv6Addr,
+        length: u8,
+    ) -> Result<(), Error> {
+        self.ack(
+            || format!("removing the route of {destination}/{length}"),
+            RouteNetlinkMessage::DelRoute(Self::route6(index, destination, length)),
             0,
         )
     }

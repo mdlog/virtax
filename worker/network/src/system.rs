@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -58,6 +59,115 @@ pub(crate) fn unchecked(device: &str) {
     if let Err(error) = std::fs::write(&path, "0") {
         tracing::warn!(path, %error, "the host's check of a packet's way back stays on for this device");
     }
+}
+
+/// The host's setting `name` of IPv6 for `device`, as read: none where the
+/// host has none.
+fn setting6(device: &str, name: &str) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{device}/{name}"))
+        .ok()
+        .map(|value| value.trim().to_owned())
+}
+
+/// A route to everywhere that the kernel itself took from a router's
+/// advertisement, as its table of IPv6 routes marks it (RTF_DEFAULT,
+/// RTF_ADDRCONF).
+const FROM_AN_ADVERTISEMENT: u32 = 0x0001_0000 | 0x0004_0000;
+
+/// The devices whose router this host would lose the moment IPv6 forwarding
+/// goes on for any device: the kernel lets go every route to everywhere it
+/// took from a router's advertisement itself, unless the route's device
+/// takes advertisements while it forwards too (`accept_ra` 2). `routes` is
+/// the kernel's table as /proc/net/ipv6_route gives it. A route a program
+/// of the host's wrote from the advertisements it reads itself is not
+/// marked so, and stays.
+pub(crate) fn routers_lost_to_forwarding(
+    routes: &str,
+    accept_ra: impl Fn(&str) -> Option<String>,
+) -> BTreeSet<String> {
+    routes
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let length = fields.nth(1)?;
+            let flags = u32::from_str_radix(fields.nth(6)?, 16).ok()?;
+            let device = fields.next()?;
+            (length == "00"
+                && flags & FROM_AN_ADVERTISEMENT != 0
+                && accept_ra(device).as_deref() != Some("2"))
+            .then(|| device.to_owned())
+        })
+        .collect()
+}
+
+/// Has the worker's own `device`, and the `card` IPv6 leaves by, pass IPv6
+/// on between the machines and the outside as far as that is the worker's
+/// to set, and says what of the host's own settings stands in the way:
+/// those it does not change.
+///
+/// `force_forwarding`, where the kernel has it (6.17 on), has one device
+/// pass on whatever the host's setting for all of them, and changes nothing
+/// else. `forwarding` for the worker's device is what the programs' look at
+/// the host's routes asks for; for the card it is set only where the card
+/// `answers` its neighbours for the machines, which the kernel does for a
+/// device that forwards alone. A write of either `forwarding` has the
+/// kernel let go the router it heard of by itself, and a card that forwards
+/// hears no more of it, unless `accept_ra` is 2 there: on such a host
+/// neither is written.
+pub(crate) fn pass_ipv6_on(device: &str, card: Option<&str>, answers: bool) {
+    for name in ["all", device].into_iter().chain(card) {
+        if setting6(name, "disable_ipv6").as_deref() != Some("0") {
+            tracing::warn!(
+                setting = format!("net.ipv6.conf.{name}.disable_ipv6"),
+                "IPv6 is off on this host where the machines' IPv6 goes by: machines reach neither this host nor the outside over IPv6; the worker does not change it"
+            );
+        }
+    }
+    let all = setting6("all", "forwarding").as_deref() == Some("1");
+    for name in std::iter::once(device).chain(card) {
+        if !set6(name, "force_forwarding") && !all {
+            tracing::warn!(
+                device = name,
+                "IPv6 forwarding is off on this host (net.ipv6.conf.all.forwarding is 0), and its kernel cannot have one device alone pass on (no force_forwarding before 6.17): machines reach nothing outside over IPv6; the worker does not change it"
+            );
+        }
+    }
+    let routes = std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
+    let lost = routers_lost_to_forwarding(&routes, |device| setting6(device, "accept_ra"));
+    for name in std::iter::once(device).chain(card.filter(|_| answers)) {
+        if setting6(name, "forwarding").as_deref() == Some("1") {
+            continue;
+        }
+        if !lost.is_empty() {
+            tracing::warn!(
+                device = name,
+                routers = ?lost,
+                "this host has its IPv6 router from the router's own advertisements, and its kernel lets such a router go the moment forwarding goes on for any device: forwarding stays off for this device, and machines reach nothing outside over IPv6. Set net.ipv6.conf.DEVICE.accept_ra to 2 for the devices named and start the worker again; the worker does not change it"
+            );
+            continue;
+        }
+        if Some(name) == card && setting6(name, "accept_ra").as_deref() == Some("1") {
+            tracing::warn!(
+                card = name,
+                "the card takes a router's advertisements only while it does not forward (its accept_ra is 1): forwarding stays off for it, and it answers no neighbour for the machines. Set net.ipv6.conf.CARD.accept_ra to 2, or to 0 where nothing of the card's comes of advertisements, and start the worker again; the worker does not change it"
+            );
+            continue;
+        }
+        if !set6(name, "forwarding") {
+            tracing::warn!(
+                device = name,
+                "IPv6 forwarding stays off for this device: machines reach nothing outside over IPv6"
+            );
+        }
+    }
+}
+
+/// Sets the host's setting `name` of IPv6 for `device` to 1 where it is not
+/// 1 already, and says whether it is 1 now: a setting the kernel does not
+/// have is not.
+fn set6(device: &str, name: &str) -> bool {
+    setting6(device, name).as_deref() == Some("1")
+        || std::fs::write(format!("/proc/sys/net/ipv6/conf/{device}/{name}"), "1").is_ok()
 }
 
 pub(crate) fn look_at_the_tunnel(device: &str) {

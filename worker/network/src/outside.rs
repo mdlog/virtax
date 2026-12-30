@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::{Command, Stdio};
 
 use tracing::debug;
@@ -26,9 +26,10 @@ fn program() -> Command {
     Command::new("nft")
 }
 
-use crate::{CardName, Error};
+use crate::{CardName, Error, Ipv6, Ipv6Outside};
 
 const TABLE: &str = "ip virtax-net";
+const TABLE6: &str = "ip6 virtax-net";
 const UNANSWERED: &str = "ip virtax-unanswered";
 const UNANSWERED_AT_THE_EDGE: &str = "ip virtax-unanswered-edge";
 
@@ -294,6 +295,76 @@ fn elements(listed: &str) -> BTreeSet<Ipv4Addr> {
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter_map(|word| word.parse().ok())
         .collect()
+}
+
+/// The worker's table for IPv6, whole. What the machines send out by the
+/// card leaves under the card's own address where the prefix is the
+/// cluster's alone (`nat`). Whatever the host would pass on to a machine,
+/// by the worker's `device`, passes only as an answer in a flow the host
+/// tracks, which a machine opened; the rest is counted and dropped. The
+/// chains are emptied and filled in one transaction, so that no packet
+/// meets them half written.
+pub(crate) fn table6(ipv6: &Ipv6, device: &str) -> String {
+    let mut prefix = [0; 16];
+    prefix[..8].copy_from_slice(&ipv6.prefix);
+    let prefix = Ipv6Addr::from(prefix);
+    let out = match (ipv6.outside, &ipv6.card) {
+        (Ipv6Outside::Nat, Some(card)) => format!(
+            "add rule {TABLE6} out iifname \"{device}\" oifname \"{card}\" ip6 saddr {prefix}/64 masquerade\n"
+        ),
+        (Ipv6Outside::Nat, None) | (Ipv6Outside::Direct, _) => String::new(),
+    };
+    format!(
+        "table {TABLE6} {{\n\
+         \tchain out {{ type nat hook postrouting priority srcnat; policy accept; }}\n\
+         \tchain forward {{ type filter hook forward priority filter; policy accept; }}\n\
+         }}\n\
+         flush chain {TABLE6} out\n\
+         flush chain {TABLE6} forward\n\
+         {out}\
+         add rule {TABLE6} forward oifname \"{device}\" ct state established,related accept\n\
+         add rule {TABLE6} forward oifname \"{device}\" counter drop\n"
+    )
+}
+
+/// Writes the worker's table for IPv6.
+pub(crate) fn keep6(ipv6: &Ipv6, device: &str) -> Result<(), Error> {
+    nft(&table6(ipv6, device))
+}
+
+/// Takes the worker's table for IPv6 away, there or not.
+pub(crate) fn remove6() -> Result<(), Error> {
+    nft(&format!("table {TABLE6} {{}}\ndelete table {TABLE6}\n"))
+}
+
+/// Whether the host has the worker's table for IPv6 as it was last written:
+/// the rule that drops what nothing let in to the machines by `device`,
+/// the one before it that lets the answers in, and the one that translates
+/// what leaves by the card, where there is to be one. Something else on the
+/// host may have wiped them (a flush of every rule); then false is said.
+pub(crate) fn holds6(ipv6: &Ipv6, device: &str) -> Result<bool, Error> {
+    let listed = program()
+        .args(["-n", "list", "table", "ip6", "virtax-net"])
+        .output()
+        .map_err(|error| Error::Nft(error.to_string()))?;
+    if !listed.status.success() {
+        return Ok(false);
+    }
+    let text = String::from_utf8_lossy(&listed.stdout);
+    let to_machines = format!("oifname \"{device}\"");
+    let rule = |ending: &str| {
+        text.lines()
+            .any(|line| line.contains(&to_machines) && line.trim_end().ends_with(ending))
+    };
+    let translated = match (ipv6.outside, &ipv6.card) {
+        (Ipv6Outside::Nat, Some(card)) => {
+            let by_card = format!("oifname \"{card}\"");
+            text.lines()
+                .any(|line| line.contains(&by_card) && line.contains("masquerade"))
+        }
+        (Ipv6Outside::Nat, None) | (Ipv6Outside::Direct, _) => true,
+    };
+    Ok(rule("accept") && rule("drop") && translated)
 }
 
 pub(crate) fn nft(ruleset: &str) -> Result<(), Error> {

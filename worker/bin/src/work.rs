@@ -1220,6 +1220,8 @@ struct Shared<C, P> {
     /// Whether the last look could not read the table back: said once,
     /// until a look reads it again.
     outside_unread: AtomicBool,
+    /// The same of the table for the machines' IPv6.
+    ipv6_unread: AtomicBool,
     routed: Mutex<Option<virtax_network::Routes>>,
     /// The addresses whose connections are to be forgotten, and where the
     /// network's maps are pinned: both used without the network's lock.
@@ -2360,6 +2362,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             // host took away is put back within a look.
             None => self.look_applies.store(true, Ordering::SeqCst),
         }
+        self.look_at_ipv6(network);
         let written = network
             .lock()
             .expect("the network is not poisoned")
@@ -2388,6 +2391,49 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             Err(error) => {
                 if !self.outside_unread.swap(true, Ordering::SeqCst) {
                     tracing::warn!(%card, "the outside card's table cannot be read back, so a table wiped behind the worker is not found: {error:#}");
+                }
+            }
+        }
+    }
+
+    /// Beside the look at the outside card's table: whether the host still
+    /// has what the worker wrote for its machines' IPv6, read with no lock
+    /// held, and written again under it when something else on the host
+    /// changed or wiped the table, or the card is another device than it
+    /// was.
+    fn look_at_ipv6(&self, network: &Mutex<virtax_network::Network>) {
+        let written = network
+            .lock()
+            .expect("the network is not poisoned")
+            .ipv6_written();
+        let Some(written) = written else {
+            return;
+        };
+        let held = virtax_network::ipv6_holds(&written);
+        if held.is_ok() && self.ipv6_unread.swap(false, Ordering::SeqCst) {
+            tracing::info!("the table for the machines' IPv6 is read back again");
+        }
+        match held {
+            Ok(true) => {}
+            Ok(false) => {
+                let mut network = network.lock().expect("the network is not poisoned");
+                if network.ipv6_written().as_ref() != Some(&written) {
+                    return;
+                }
+                tracing::warn!(
+                    "the table for the machines' IPv6 is not on the host as the worker wrote it (something else on the host changed or wiped it), or its card is another device than it was: it is written again"
+                );
+                if let Err(error) = network.ipv6_again() {
+                    tracing::error!(
+                        "the table for the machines' IPv6 cannot be written again: {error:#}"
+                    );
+                }
+            }
+            Err(error) => {
+                if !self.ipv6_unread.swap(true, Ordering::SeqCst) {
+                    tracing::warn!(
+                        "the table for the machines' IPv6 cannot be read back, so one wiped behind the worker is not found: {error:#}"
+                    );
                 }
             }
         }
@@ -4121,6 +4167,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 outside_looked: Mutex::default(),
                 own_swept: Mutex::default(),
                 outside_unread: AtomicBool::new(false),
+                ipv6_unread: AtomicBool::new(false),
                 routed: Mutex::default(),
                 speaker: None,
                 announced: None,

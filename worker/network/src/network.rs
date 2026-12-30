@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::io::ErrorKind;
 use std::iter;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -236,6 +236,13 @@ pub struct Network {
     /// IPv6 for the machines as this worker carries it: none when it was
     /// given no prefix, and none when the kernel refused a program for it.
     ipv6: Option<Ipv6>,
+    /// The card IPv6 leaves by, as the kernel numbered it when the programs
+    /// were last told of it: a look compares the card with it, which may be
+    /// another device than it was.
+    card6: Option<u32>,
+    /// Whether the host's address and routes for IPv6 could not be kept at
+    /// the last try: said once, and once more when they are kept again.
+    ipv6_unkept: bool,
     /// The tunnel device to the fabric, when this host is an endpoint of one
     /// and the programs for it were taken.
     fabric: Option<u32>,
@@ -361,6 +368,15 @@ struct ConnectedApplied {
     here: BTreeSet<Vni>,
     tapped: BTreeSet<Vni>,
     connected: Vec<ConnectedRoute>,
+}
+
+/// What a worker last wrote on the host for its machines' IPv6, as
+/// [`Network::ipv6_written`] has it: the table, and the card as the kernel
+/// numbered it when the programs were told of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ipv6Written {
+    pub(crate) ipv6: Ipv6,
+    pub(crate) card: Option<u32>,
 }
 
 /// What a tap was set up as: the device's index, its program attached to
@@ -607,6 +623,8 @@ impl Network {
             device,
             connected,
             ipv6,
+            card6: None,
+            ipv6_unkept: false,
             fabric: None,
             fabric_links: Vec::new(),
             links_unwritten: false,
@@ -641,24 +659,7 @@ impl Network {
             refuse_updates: false,
         };
         network.configure()?;
-        network.configure6()?;
-        match &network.ipv6 {
-            Some(_) => {
-                let path = network.settings.pins.join(TAPS6);
-                std::fs::create_dir_all(&path).map_err(|source| Error::File {
-                    action: "making",
-                    path,
-                    source,
-                })?;
-            }
-            // The map they read is all zero by now: whatever stays attached
-            // passes every frame on, and IPv4 is as it was.
-            None => {
-                if let Err(error) = take_ipv6_away(&network.settings.pins) {
-                    warn!(error = %error, "a program for IPv6 that an earlier run attached stays attached, and passes every frame on");
-                }
-            }
-        }
+        network.open_ipv6()?;
         attach(
             &mut network.ebpf,
             Program::FromOtherHosts,
@@ -1173,6 +1174,202 @@ impl Network {
         Ok(())
     }
 
+    /// Brings IPv6 up on a worker that carries it, before any program of
+    /// this run is attached, and takes away what an earlier run left of it
+    /// on one that does not. Nothing of IPv6 that fails keeps the worker
+    /// from carrying IPv4: it is said, and the worker goes on as one given
+    /// no prefix.
+    fn open_ipv6(&mut self) -> Result<(), Error> {
+        let mut begun = false;
+        if self.ipv6.is_some()
+            && let Err(error) = self.carry_ipv6()
+        {
+            warn!(error = %error, "IPv6 cannot be set up on this worker: its machines have IPv4 alone");
+            self.ipv6 = None;
+            begun = true;
+        }
+        if self.ipv6.is_some() {
+            return Ok(());
+        }
+        // The programs first: once they are gone nothing of IPv6 passes,
+        // and the host's table can go. The map last, so that a start cut
+        // short before it finds at the next what is still to be taken away.
+        if let Err(error) = take_ipv6_away(&self.settings.pins) {
+            warn!(error = %error, "a program for IPv6 that an earlier run attached stays attached");
+        }
+        if begun || self.carried_ipv6() {
+            self.leave_ipv6();
+        }
+        self.configure6()
+    }
+
+    /// Whether an earlier run carried IPv6 here, as the map its programs
+    /// read still says before this run writes it.
+    fn carried_ipv6(&mut self) -> bool {
+        self.ebpf
+            .map_mut(names::CONFIG6)
+            .and_then(|map| Array::<&mut MapData, maps::Config6>::try_from(map).ok())
+            .and_then(|array| array.get(&0, 0).ok())
+            .is_some_and(|config| config.flags & maps::flags6::ON != 0)
+    }
+
+    /// Sets IPv6 up in the order that leaves nothing open half way: the
+    /// host's table first, which lets nothing in to a machine that it did
+    /// not ask for; then what the programs read; then the programs at the
+    /// worker's own devices, each before the one that carries IPv4 there.
+    fn carry_ipv6(&mut self) -> Result<(), Error> {
+        let Some(ipv6) = self.ipv6.clone() else {
+            return Ok(());
+        };
+        outside::keep6(&ipv6, DEVICE)?;
+        self.configure6()?;
+        let path = self.settings.pins.join(TAPS6);
+        std::fs::create_dir_all(&path).map_err(|source| Error::File {
+            action: "making",
+            path,
+            source,
+        })?;
+        attach(
+            &mut self.ebpf,
+            Program::FromOtherHostsV6,
+            Hook::new(self.tunnel, TcAttachType::Ingress, Order::First),
+            &self.settings.pins.join(Program::FromOtherHostsV6.name()),
+        )?;
+        attach(
+            &mut self.ebpf,
+            Program::FromThisHostV6,
+            Hook::new(self.device, TcAttachType::Egress, Order::First),
+            &self.settings.pins.join(Program::FromThisHostV6.name()),
+        )?;
+        self.settle_ipv6_on_the_host();
+        Ok(())
+    }
+
+    /// Has the host pass IPv6 on between the machines and the outside, as
+    /// far as that is the worker's to set, and keeps the gateway's address
+    /// and the routes to the machines: at the start, and again when a look
+    /// finds the card another device than it was.
+    fn settle_ipv6_on_the_host(&mut self) {
+        let Some(ipv6) = &self.ipv6 else {
+            return;
+        };
+        let card = ipv6
+            .card
+            .as_ref()
+            .filter(|card| system::index(card.as_str()).is_some());
+        system::pass_ipv6_on(
+            DEVICE,
+            card.map(CardName::as_str),
+            ipv6.outside == Ipv6Outside::Direct,
+        );
+        self.keep_ipv6();
+    }
+
+    /// Keeps on the host what carries IPv6 between it and the machines by
+    /// the worker's device. A host that refuses it (one with IPv6 off) is
+    /// said once, and once more when it holds again: IPv4 is applied as
+    /// ever, and each apply tries again.
+    fn keep_ipv6(&mut self) {
+        let Some(ipv6) = self.ipv6.clone() else {
+            return;
+        };
+        match (self.bring_ipv6(&ipv6), self.ipv6_unkept) {
+            (Ok(()), false) | (Err(_), true) => {}
+            (Ok(()), true) => {
+                self.ipv6_unkept = false;
+                info!("the host keeps the address and the routes for the machines' IPv6 again");
+            }
+            (Err(error), false) => {
+                self.ipv6_unkept = true;
+                warn!(error = %error, "the host does not keep the address and the routes for the machines' IPv6: machines reach neither this host nor the outside over IPv6 until it does, and each apply tries again");
+            }
+        }
+    }
+
+    /// The gateway's own address under the prefix on the worker's device,
+    /// which the host answers a machine from and sends to one from, and no
+    /// other; and the route to every machine by that device, nothing
+    /// larger than the machines' devices take, where the prefix is the
+    /// cluster's alone.
+    fn bring_ipv6(&mut self, ipv6: &Ipv6) -> Result<(), Error> {
+        let gateway = Ipv6Addr::from(maps::v6::global(
+            &ipv6.prefix,
+            self.settings.gateway.octets(),
+        ));
+        let held = self.netlink.addresses6(self.device)?;
+        if !held.contains(&gateway) {
+            self.netlink.add_address6(self.device, gateway)?;
+        }
+        for address in held.into_iter().filter(|held| *held != gateway) {
+            self.netlink.remove_address6(self.device, address)?;
+        }
+        let wanted: BTreeSet<(Ipv6Addr, u8)> = match ipv6.outside {
+            Ipv6Outside::Nat => {
+                let mut every = [0; 16];
+                every[..8].copy_from_slice(&ipv6.prefix);
+                BTreeSet::from([(Ipv6Addr::from(every), 64)])
+            }
+            Ipv6Outside::Direct => BTreeSet::new(),
+        };
+        let routed: BTreeSet<(Ipv6Addr, u8)> =
+            self.netlink.routes6(self.device)?.into_iter().collect();
+        for (destination, length) in wanted.difference(&routed) {
+            self.netlink
+                .add_route6(self.device, *destination, *length, self.settings.mtu)?;
+        }
+        for (destination, length) in routed.difference(&wanted) {
+            self.netlink
+                .remove_route6(self.device, *destination, *length)?;
+        }
+        Ok(())
+    }
+
+    /// Takes away from the host what an earlier run put there for IPv6: its
+    /// table, and the address and the routes of the worker's device. What
+    /// cannot be taken away is said and left.
+    fn leave_ipv6(&mut self) {
+        let left = outside::remove6().and_then(|()| {
+            for address in self.netlink.addresses6(self.device)? {
+                self.netlink.remove_address6(self.device, address)?;
+            }
+            for (destination, length) in self.netlink.routes6(self.device)? {
+                self.netlink
+                    .remove_route6(self.device, destination, length)?;
+            }
+            Ok(())
+        });
+        match left {
+            Ok(()) => info!("no IPv6: the host's table, address and routes for it are taken away"),
+            Err(error) => {
+                warn!(error = %error, "what an earlier run put on the host for IPv6 is not all taken away");
+            }
+        }
+    }
+
+    /// What the worker last wrote on the host for its machines' IPv6: what
+    /// a look at the host, outside the network's lock, compares the host
+    /// with. None on a worker that carries no IPv6.
+    pub fn ipv6_written(&self) -> Option<Ipv6Written> {
+        Some(Ipv6Written {
+            ipv6: self.ipv6.clone()?,
+            card: self.card6,
+        })
+    }
+
+    /// Writes the host's table for IPv6 again, tells the programs of the
+    /// card as the kernel numbers it now and settles the host for it: after
+    /// the host lost the table behind the worker, or the card was made
+    /// anew.
+    pub fn ipv6_again(&mut self) -> Result<(), Error> {
+        let Some(ipv6) = self.ipv6.clone() else {
+            return Ok(());
+        };
+        outside::keep6(&ipv6, DEVICE)?;
+        self.configure6()?;
+        self.settle_ipv6_on_the_host();
+        Ok(())
+    }
+
     /// The card IPv6 leaves by, as the kernel numbers it now: none where no
     /// card is named, or the one named is not there.
     fn card6(&self) -> Option<u32> {
@@ -1186,9 +1383,10 @@ impl Network {
     /// every machine. A worker that carries no IPv6 writes it all zero,
     /// under which a program an earlier run attached passes every frame on.
     fn configure6(&mut self) -> Result<(), Error> {
+        self.card6 = self.card6();
         let config = match &self.ipv6 {
             Some(ipv6) => {
-                let card = self.card6();
+                let card = self.card6;
                 if let (Some(named), None) = (&ipv6.card, card) {
                     warn!(card = %named, "the card for IPv6 is not there: nothing a machine sends over IPv6 leaves this worker until it is");
                 }
@@ -2066,6 +2264,7 @@ impl Network {
             removed = changes.remove.len(),
             "addresses of the host services"
         );
+        self.keep_ipv6();
         let linked = started.elapsed();
         if self.settings.outside.is_some() {
             // The cluster's own nets alone: a net of a connected network never
@@ -2300,12 +2499,25 @@ impl Network {
             .map(|net| net.address)
             .chain(held.iter().copied())
             .collect();
-        let forgotten = crate::conntrack::forget(|address| {
+        let taken = |address: Ipv4Addr| {
             to_forget.contains(&address)
                 || (sweep
                     && block.contains(address)
                     && address != gateway
                     && !spared.contains(&address))
+        };
+        // The same addresses over IPv6: a machine's address there is the
+        // prefix and its IPv4 address, so it changes its machine with it.
+        let forgotten = crate::conntrack::forget(taken).and_then(|forgotten| {
+            let Some(ipv6) = &self.ipv6 else {
+                return Ok(forgotten);
+            };
+            let more = crate::conntrack::forget6(|address| {
+                let address = address.octets();
+                maps::v6::within(&ipv6.prefix, &address)
+                    && maps::v6::embedded(&address).is_some_and(|machine| taken(machine.into()))
+            })?;
+            Ok(forgotten + more)
         });
         match forgotten {
             Ok(forgotten) => {
@@ -2807,6 +3019,9 @@ impl Network {
         remove_directory(&taps6)?;
         if let Some(outside) = &self.settings.outside {
             outside::remove(outside)?;
+        }
+        if self.ipv6.is_some() {
+            outside::remove6()?;
         }
         self.netlink.remove(self.tunnel)?;
         if let Some(fabric) = self.fabric {

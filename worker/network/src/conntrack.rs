@@ -6,7 +6,7 @@
 //! the new one sends nothing in a connection the old one opened.
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use netlink_sys::protocols::NETLINK_NETFILTER;
 use netlink_sys::{Socket, SocketAddr};
@@ -24,6 +24,7 @@ const IPCTNL_MSG_CT_NEW: u16 = 0;
 const IPCTNL_MSG_CT_GET: u16 = 1;
 const IPCTNL_MSG_CT_DELETE: u16 = 2;
 const AF_INET: u8 = 2;
+const AF_INET6: u8 = 10;
 const NFGENMSG: usize = 4;
 const NLA_HEADER: usize = 4;
 const NLA_TYPE_MASK: u16 = 0x3fff;
@@ -32,13 +33,15 @@ const CTA_ZONE: u16 = 18;
 const CTA_TUPLE_IP: u16 = 1;
 const CTA_IP_V4_SRC: u16 = 1;
 const CTA_IP_V4_DST: u16 = 2;
+const CTA_IP_V6_SRC: u16 = 3;
+const CTA_IP_V6_DST: u16 = 4;
 
 /// One connection of the host's record: the attributes that name it, as the
 /// kernel gave them, to be given back to delete it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Tracked {
-    source: Ipv4Addr,
-    destination: Ipv4Addr,
+    source: IpAddr,
+    destination: IpAddr,
     /// The original tuple's attribute and the zone's, whole, padded.
     names: Vec<u8>,
 }
@@ -49,6 +52,21 @@ struct Tracked {
 /// once and those taken are deleted one by one; one gone meanwhile is counted
 /// as gone.
 pub(crate) fn forget(of: impl Fn(Ipv4Addr) -> bool) -> Result<usize, Error> {
+    forget_in(AF_INET, |address| match address {
+        IpAddr::V4(address) => of(address),
+        IpAddr::V6(_) => false,
+    })
+}
+
+/// As [`forget`], of the connections the host's kernel tracks for IPv6.
+pub(crate) fn forget6(of: impl Fn(Ipv6Addr) -> bool) -> Result<usize, Error> {
+    forget_in(AF_INET6, |address| match address {
+        IpAddr::V4(_) => false,
+        IpAddr::V6(address) => of(address),
+    })
+}
+
+fn forget_in(family: u8, of: impl Fn(IpAddr) -> bool) -> Result<usize, Error> {
     #[cfg(test)]
     if REFUSED.get() {
         return Err(Error::Netlink {
@@ -60,7 +78,9 @@ pub(crate) fn forget(of: impl Fn(Ipv4Addr) -> bool) -> Result<usize, Error> {
     // Only what is taken is kept as the record is read: never the whole
     // table, under the network's lock.
     let tracked = link
-        .dump(|connection| of(connection.source) || of(connection.destination))
+        .dump(family, |connection| {
+            of(connection.source) || of(connection.destination)
+        })
         .map_err(read_failed)?;
     let mut forgotten = 0;
     for connection in &tracked {
@@ -92,10 +112,17 @@ thread_local! {
 /// kernel tracks, for tests to look at.
 #[cfg(test)]
 pub(crate) fn tracked() -> Result<Vec<(Ipv4Addr, Ipv4Addr)>, Error> {
-    let tracked = Ctnetlink::open()?.dump(|_| true).map_err(read_failed)?;
+    let tracked = Ctnetlink::open()?
+        .dump(AF_INET, |_| true)
+        .map_err(read_failed)?;
     Ok(tracked
         .into_iter()
-        .map(|connection| (connection.source, connection.destination))
+        .filter_map(
+            |connection| match (connection.source, connection.destination) {
+                (IpAddr::V4(source), IpAddr::V4(destination)) => Some((source, destination)),
+                _ => None,
+            },
+        )
         .collect())
 }
 
@@ -103,7 +130,7 @@ pub(crate) fn tracked() -> Result<Vec<(Ipv4Addr, Ipv4Addr)>, Error> {
 /// one without ctnetlink (nf_conntrack_netlink) refuses every request to it
 /// as invalid, as nfnetlink does for a subsystem it does not have.
 pub(crate) fn answers() -> bool {
-    Ctnetlink::open().is_ok_and(|mut link| link.dump(|_| false).is_ok())
+    Ctnetlink::open().is_ok_and(|mut link| link.dump(AF_INET, |_| false).is_ok())
 }
 
 /// The module by which the host's kernel answers its connection tracking.
@@ -144,7 +171,7 @@ impl Ctnetlink {
         })
     }
 
-    fn request(&mut self, kind: u16, flags: u16, attributes: &[u8]) -> io::Result<u32> {
+    fn request(&mut self, kind: u16, flags: u16, family: u8, attributes: &[u8]) -> io::Result<u32> {
         self.sequence = self.sequence.wrapping_add(1);
         let length = NLMSG_HEADER + NFGENMSG + attributes.len();
         let mut message = Vec::with_capacity(length);
@@ -153,15 +180,15 @@ impl Ctnetlink {
         message.extend_from_slice(&(NLM_F_REQUEST | flags).to_ne_bytes());
         message.extend_from_slice(&self.sequence.to_ne_bytes());
         message.extend_from_slice(&0_u32.to_ne_bytes());
-        message.extend_from_slice(&[AF_INET, 0, 0, 0]);
+        message.extend_from_slice(&[family, 0, 0, 0]);
         message.extend_from_slice(attributes);
         self.socket.send(&message, 0)?;
         Ok(self.sequence)
     }
 
-    /// Every connection tracked for IPv4.
-    fn dump(&mut self, taken: impl Fn(&Tracked) -> bool) -> io::Result<Vec<Tracked>> {
-        let sequence = self.request(IPCTNL_MSG_CT_GET, NLM_F_DUMP, &[])?;
+    /// Every connection tracked for `family`, IPv4 or IPv6.
+    fn dump(&mut self, family: u8, taken: impl Fn(&Tracked) -> bool) -> io::Result<Vec<Tracked>> {
+        let sequence = self.request(IPCTNL_MSG_CT_GET, NLM_F_DUMP, family, &[])?;
         let mut tracked = Vec::new();
         loop {
             let (received, _) = self.socket.recv_from_full()?;
@@ -189,7 +216,11 @@ impl Ctnetlink {
     }
 
     fn delete(&mut self, connection: &Tracked) -> io::Result<()> {
-        let sequence = self.request(IPCTNL_MSG_CT_DELETE, NLM_F_ACK, &connection.names)?;
+        let family = match connection.source {
+            IpAddr::V4(_) => AF_INET,
+            IpAddr::V6(_) => AF_INET6,
+        };
+        let sequence = self.request(IPCTNL_MSG_CT_DELETE, NLM_F_ACK, family, &connection.names)?;
         loop {
             let (received, _) = self.socket.recv_from_full()?;
             for (kind, sequence_of, body) in messages(&received)? {
@@ -251,7 +282,7 @@ fn attributes(body: &[u8]) -> Vec<(u16, &[u8], &[u8])> {
     found
 }
 
-/// A connection read from a dump's message, when it is IPv4.
+/// A connection read from a dump's message, when it is IPv4 or IPv6.
 fn tracked_of(body: &[u8]) -> Option<Tracked> {
     let top = attributes(body);
     let (_, original, original_whole) = top.iter().find(|(kind, _, _)| *kind == CTA_TUPLE_ORIG)?;
@@ -259,18 +290,26 @@ fn tracked_of(body: &[u8]) -> Option<Tracked> {
         .into_iter()
         .find(|(kind, _, _)| *kind == CTA_TUPLE_IP)?;
     let ip = attributes(ip);
-    let address = |wanted: u16| -> Option<Ipv4Addr> {
-        let (_, value, _) = ip.iter().find(|(kind, _, _)| *kind == wanted)?;
-        let octets: [u8; 4] = (*value).try_into().ok()?;
-        Some(Ipv4Addr::from(octets))
+    let address = |v4: u16, v6: u16| -> Option<IpAddr> {
+        ip.iter().find_map(|(kind, value, _)| {
+            if *kind == v4 {
+                let octets: [u8; 4] = (*value).try_into().ok()?;
+                Some(IpAddr::from(octets))
+            } else if *kind == v6 {
+                let octets: [u8; 16] = (*value).try_into().ok()?;
+                Some(IpAddr::from(octets))
+            } else {
+                None
+            }
+        })
     };
     let mut names = original_whole.to_vec();
     if let Some((_, _, zone)) = top.iter().find(|(kind, _, _)| *kind == CTA_ZONE) {
         names.extend_from_slice(zone);
     }
     Some(Tracked {
-        source: address(CTA_IP_V4_SRC)?,
-        destination: address(CTA_IP_V4_DST)?,
+        source: address(CTA_IP_V4_SRC, CTA_IP_V6_SRC)?,
+        destination: address(CTA_IP_V4_DST, CTA_IP_V6_DST)?,
         names,
     })
 }

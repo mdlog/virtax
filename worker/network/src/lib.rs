@@ -31,8 +31,8 @@ pub use naming::{
     all_ready as names_devices_ready, device as names_device, ready as names_device_ready,
 };
 pub use network::{
-    Carried, Counted, DEVICE, FABRIC_TUNNEL, FoundTap, HardwareLooked, HardwareWanted, Marks,
-    Network, OwnBounds, TUNNEL, connections_of, keep_the_hardware, seed_own_openings,
+    Carried, Counted, DEVICE, FABRIC_TUNNEL, FoundTap, HardwareLooked, HardwareWanted, Ipv6Written,
+    Marks, Network, OwnBounds, TUNNEL, connections_of, keep_the_hardware, seed_own_openings,
     sweep_own_openings,
 };
 pub use programs::programs;
@@ -58,4 +58,21 @@ pub fn outside_holds(
     unanswered: bool,
 ) -> Result<bool, Error> {
     outside::holds(card, nets, unanswered)
+}
+
+/// Whether the host has what the worker last wrote for its machines' IPv6:
+/// its table as it was written, and the card the device it was when the
+/// programs were told of it. Read from nft, by a caller that holds no lock
+/// of the network's.
+///
+/// # Errors
+///
+/// When nft cannot be run.
+pub fn ipv6_holds(written: &Ipv6Written) -> Result<bool, Error> {
+    let card = written
+        .ipv6
+        .card
+        .as_ref()
+        .and_then(|card| system::index(card.as_str()));
+    Ok(card == written.card && outside::holds6(&written.ipv6, DEVICE)?)
 }
