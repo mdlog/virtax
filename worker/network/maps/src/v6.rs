@@ -48,7 +48,9 @@ const LINK_LOCAL: Prefix = [0xfe, 0x80, 0, 0, 0, 0, 0, 0];
 /// of its hardware address `02:00:a:b:c:d`, whose first byte's `02` the
 /// modification clears.
 pub const fn identifier(address: Address) -> [u8; 8] {
-    [0, 0, address[0], 0xff, 0xfe, address[1], address[2], address[3]]
+    [
+        0, 0, address[0], 0xff, 0xfe, address[1], address[2], address[3],
+    ]
 }
 
 const fn joined(prefix: &Prefix, identifier: [u8; 8]) -> Address6 {
@@ -168,7 +170,11 @@ const ROUTER_SOLICITED_OVERRIDE: u8 = 0xe0;
 
 const FOREVER: [u8; 4] = [0xff; 4];
 
-const fn copy<const N: usize, const M: usize>(mut into: [u8; N], at: usize, from: &[u8; M]) -> [u8; N] {
+const fn copy<const N: usize, const M: usize>(
+    mut into: [u8; N],
+    at: usize,
+    from: &[u8; M],
+) -> [u8; N] {
     let mut i = 0;
     while i < M {
         into[at + i] = from[i];
@@ -177,7 +183,11 @@ const fn copy<const N: usize, const M: usize>(mut into: [u8; N], at: usize, from
     into
 }
 
-const fn header<const N: usize>(mut packet: [u8; N], source: &Address6, destination: &Address6) -> [u8; N] {
+const fn header<const N: usize>(
+    mut packet: [u8; N],
+    source: &Address6,
+    destination: &Address6,
+) -> [u8; N] {
     packet[0] = 0x60;
     let length = ((N - IPV6_HEADER) as u16).to_be_bytes();
     packet[4] = length[0];
@@ -212,8 +222,16 @@ const fn summed<const N: usize>(mut packet: [u8; N]) -> [u8; N] {
 /// node, with the gateway's hardware address, the machines' MTU and the
 /// cluster's prefix to make an address of. It is the same for every machine,
 /// so the worker makes it once and the programs only copy it.
-pub const fn router_advertisement(prefix: &Prefix, gateway: Address, mtu: u16) -> [u8; ROUTER_ADVERTISEMENT] {
-    let mut packet = header([0u8; ROUTER_ADVERTISEMENT], &link_local(gateway), &ALL_NODES);
+pub const fn router_advertisement(
+    prefix: &Prefix,
+    gateway: Address,
+    mtu: u16,
+) -> [u8; ROUTER_ADVERTISEMENT] {
+    let mut packet = header(
+        [0u8; ROUTER_ADVERTISEMENT],
+        &link_local(gateway),
+        &ALL_NODES,
+    );
     let at = IPV6_HEADER;
     packet[at] = kind::ROUTER_ADVERTISEMENT;
     packet[at + 4] = HOP_LIMIT;
@@ -246,7 +264,11 @@ pub const fn router_advertisement(prefix: &Prefix, gateway: Address, mtu: u16) -
 /// is at `at`, the gateway's hardware address, said to `to`, the
 /// solicitation's source.
 #[inline(always)]
-pub const fn neighbour_advertisement(asked: &Address6, at: Hardware, to: &Address6) -> [u8; NEIGHBOUR_ADVERTISEMENT] {
+pub const fn neighbour_advertisement(
+    asked: &Address6,
+    at: Hardware,
+    to: &Address6,
+) -> [u8; NEIGHBOUR_ADVERTISEMENT] {
     let mut packet = header([0u8; NEIGHBOUR_ADVERTISEMENT], asked, to);
     let message = IPV6_HEADER;
     packet[message] = kind::NEIGHBOUR_ADVERTISEMENT;
@@ -300,12 +322,21 @@ mod tests {
         assert_eq!(said(link_local(MACHINE)), "fe80::aff:fe40:2");
         assert_eq!(said(global(&PREFIX, MACHINE)), "fd5a:172b:1::aff:fe40:2");
         assert_eq!(said(link_local(GATEWAY)), "fe80::aff:fe40:1");
-        assert_eq!(said(global(&PREFIX, [192, 168, 255, 254])), "fd5a:172b:1::c0ff:fea8:fffe");
+        assert_eq!(
+            said(global(&PREFIX, [192, 168, 255, 254])),
+            "fd5a:172b:1::c0ff:fea8:fffe"
+        );
     }
 
     #[test]
     fn the_ipv4_address_is_read_back_out_of_every_address_made() {
-        for address in [MACHINE, GATEWAY, [0, 0, 0, 0], [255, 255, 255, 255], [172, 16, 9, 200]] {
+        for address in [
+            MACHINE,
+            GATEWAY,
+            [0, 0, 0, 0],
+            [255, 255, 255, 255],
+            [172, 16, 9, 200],
+        ] {
             assert_eq!(embedded(&global(&PREFIX, address)), Some(address));
             assert_eq!(embedded(&link_local(address)), Some(address));
             assert!(within(&PREFIX, &global(&PREFIX, address)));
@@ -330,11 +361,27 @@ mod tests {
 
     #[test]
     fn what_never_leaves_for_the_outside() {
-        for text in ["::", "::1", "::ffff:10.64.0.2", "::10.64.0.2", "fe80::1", "febf::1", "ff02::1", "ff0e::1"] {
+        for text in [
+            "::",
+            "::1",
+            "::ffff:10.64.0.2",
+            "::10.64.0.2",
+            "fe80::1",
+            "febf::1",
+            "ff02::1",
+            "ff0e::1",
+        ] {
             let address: Ipv6Addr = text.parse().expect("an address");
             assert!(never_outside(&address.octets()), "{text}");
         }
-        for text in ["2001:4860:4860::8888", "fd00::1", "64:ff9b::808:808", "fec0::1", "::1:0:0", "100::1"] {
+        for text in [
+            "2001:4860:4860::8888",
+            "fd00::1",
+            "64:ff9b::808:808",
+            "fec0::1",
+            "::1:0:0",
+            "100::1",
+        ] {
             let address: Ipv6Addr = text.parse().expect("an address");
             assert!(!never_outside(&address.octets()), "{text}");
         }
@@ -389,9 +436,15 @@ mod tests {
         for last in 0..=255u8 {
             let asked = global(&PREFIX, [10, 64, last, 255 - last]);
             let to = global(&PREFIX, [10, 65, 255 - last, last]);
-            assert_eq!(left_over(&neighbour_advertisement(&asked, hardware(GATEWAY), &to)), 0);
+            assert_eq!(
+                left_over(&neighbour_advertisement(&asked, hardware(GATEWAY), &to)),
+                0
+            );
             let prefix = [0x20, 0x01, 0x0d, 0xb8, last, 0xff, 0xff, last];
-            assert_eq!(left_over(&router_advertisement(&prefix, [10, last, 0, 1], 1450)), 0);
+            assert_eq!(
+                left_over(&router_advertisement(&prefix, [10, last, 0, 1], 1450)),
+                0
+            );
         }
     }
 }
