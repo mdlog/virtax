@@ -2,13 +2,17 @@ mod interfaces;
 mod netlink;
 
 use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::fs::File;
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use virtax_init_proto::init::NetSettings;
 
+use crate::mount;
 use interfaces::Net;
 pub use interfaces::loopback;
 use netlink::{Netlink, Present, Rule, Table};
@@ -556,9 +560,73 @@ fn apply(
             netlink.forget(index, address, prefix)?;
         }
         netlink.alone(index, net.address)?;
+        addresses_used_at_once(&interface.name);
     }
     netlink.link(index, true)?;
     route(netlink, net, was, index, way)
+}
+
+/// The settings of an interface's IPv6 by which the kernel waits before it
+/// uses an address it gave itself: how many times it asks the link whether
+/// another holds the address (duplicate address detection), a second each,
+/// and the longest it waits, at random, before it first asks. The kernel
+/// names the second for router solicitations; the first of those goes out
+/// as soon as the link's own address is in use.
+const WAITS: [&str; 2] = ["dad_transmits", "router_solicitation_delay"];
+
+/// Has the kernel use each IPv6 address it gives itself on `interface` at
+/// once, neither waiting nor asking the link whether another holds it: for
+/// one of the machine's own nets, before init brings it up.
+///
+/// On a machine's link nothing could answer. Only the worker is there, and
+/// it answers for every neighbour, lets the machine send from its own
+/// address alone, and neither answers nor passes on what a machine asks of
+/// an address it is trying. So the asking is only a wait: one to two seconds
+/// for the link's own address, then as long again for the one a router's
+/// advertisement gives, each time the link comes up, as it does when a
+/// machine starts and when one is carried on from a point.
+///
+/// Only this interface is set, never `all` or `default`: an interface the
+/// machine makes itself keeps the kernel's ways. Where there is nothing to
+/// set (a kernel without IPv6, an interface whose largest packet is too
+/// small for it) nothing is said; any other failure is logged and no more,
+/// for the net is set all the same and only waits as the kernel has it.
+fn addresses_used_at_once(interface: &str) {
+    // The kernel's names for every interface and for the ones to come: it
+    // gives IPv6 to no interface so named, and init sets neither.
+    if matches!(interface, "all" | "default") {
+        return;
+    }
+    match no_waits(interface) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(%interface, %error, "cannot have the kernel use the net's IPv6 addresses at once; it waits before each");
+        }
+    }
+}
+
+/// Sets each of [`WAITS`] of `interface`'s IPv6 to none.
+fn no_waits(interface: &str) -> io::Result<()> {
+    let processes = processes()?;
+    for setting in WAITS {
+        let name = CString::new(format!("sys/net/ipv6/conf/{interface}/{setting}"))?;
+        let setting = mount::open_at(processes.as_fd(), &name, libc::O_WRONLY)?;
+        File::from(setting).write_all(b"0")?;
+    }
+    Ok(())
+}
+
+/// The kernel's process file system, where its settings are files: the one
+/// at `/proc`, or, where none is there, one of init's own that is mounted
+/// nowhere, as init finds the machine's disks. A machine's nets are first
+/// set before its boot disk is mounted, and `/proc` with it.
+fn processes() -> io::Result<OwnedFd> {
+    if Path::new("/proc/sys").exists() {
+        File::open("/proc").map(OwnedFd::from)
+    } else {
+        mount::detached("proc")
+    }
 }
 
 /// The routes of `net` out through the interface `out`: its own, or the
@@ -1607,6 +1675,119 @@ mod tests {
         assert!(
             passes_inside_a_namespace_of_its_own(
                 "nets::tests::inside_an_answer_leaves_by_the_net_it_came_in_on"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    /// What the kernel has for each of [`WAITS`] on `interface`, which may
+    /// be `all` or `default`.
+    fn waits(interface: &str) -> [String; 2] {
+        WAITS.map(|setting| {
+            std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{interface}/{setting}"))
+                .unwrap_or_else(|error| panic!("{setting} of {interface} is not read: {error}"))
+                .trim()
+                .to_owned()
+        })
+    }
+
+    fn set_waits(interface: &str, value: &str) {
+        for setting in WAITS {
+            std::fs::write(
+                format!("/proc/sys/net/ipv6/conf/{interface}/{setting}"),
+                value,
+            )
+            .unwrap_or_else(|error| panic!("{setting} of {interface} is not set: {error}"));
+        }
+    }
+
+    #[test]
+    #[ignore = "run inside a net namespace of its own by a_net_s_ipv6_addresses_are_used_at_once_and_no_other_interface_s_in_a_namespace_of_its_own"]
+    fn inside_a_net_s_ipv6_addresses_are_used_at_once_and_no_other_interface_s() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
+        two_interfaces();
+        // Told apart from what init sets, whatever this kernel starts with.
+        for interface in ["all", "default", "virtax0", "virtax1"] {
+            set_waits(interface, "3");
+        }
+        let mut known = known();
+        known.set(&[main_net()]).expect("the net is set");
+        let main = interface_of("10.64.0.2");
+        let other = if main == "virtax0" {
+            "virtax1"
+        } else {
+            "virtax0"
+        };
+        assert_eq!(waits(&main), ["0", "0"], "the net's own interface");
+        for left in ["all", "default", other] {
+            assert_eq!(waits(left), ["3", "3"], "{left} is left as it was");
+        }
+        // An interface the machine makes itself takes what `default` holds.
+        ip("link add own0 type bridge");
+        assert_eq!(waits("own0"), ["3", "3"]);
+
+        // A telling that changes nothing of the net, as the one after a wake
+        // or a move, sets nothing: what the machine set since stays.
+        set_waits(&main, "2");
+        known
+            .set(&[main_net()])
+            .expect("the same net again is fine");
+        assert_eq!(waits(&main), ["2", "2"]);
+
+        // A net given another address, as in a machine carried on from a
+        // point, is set anew.
+        known
+            .set(&[net("main", "10.64.0.7", &[])])
+            .expect("the net is changed");
+        assert_eq!(interface_of("10.64.0.7"), main);
+        assert_eq!(waits(&main), ["0", "0"]);
+        for left in ["all", "default", other, "own0"] {
+            assert_eq!(waits(left), ["3", "3"], "{left} is left as it was");
+        }
+    }
+
+    #[test]
+    fn a_net_s_ipv6_addresses_are_used_at_once_and_no_other_interface_s_in_a_namespace_of_its_own()
+    {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_a_net_s_ipv6_addresses_are_used_at_once_and_no_other_interface_s"
+            ),
+            "the test failed inside a namespace of its own"
+        );
+    }
+
+    /// The kernel takes IPv6 off an interface whose largest packet is under
+    /// the 1280 bytes it needs, its settings with it: as on a kernel without
+    /// IPv6, init finds nothing to set, and the net is set as ever.
+    #[test]
+    #[ignore = "run inside a net namespace of its own by a_net_whose_interface_has_no_ipv6_is_set_all_the_same_in_a_namespace_of_its_own"]
+    fn inside_a_net_whose_interface_has_no_ipv6_is_set_all_the_same() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Net]);
+        two_interfaces();
+        let mut known = known();
+        known
+            .set(&[NetSettings {
+                largest: 1000,
+                ..main_net()
+            }])
+            .expect("the net is set");
+        let main = interface_of("10.64.0.2");
+        assert!(
+            !Path::new("/proc/sys/net/ipv6/conf").join(&main).exists(),
+            "{main} has IPv6"
+        );
+        let link = link_of(&main);
+        assert!(link.contains("mtu 1000") && link.contains(",UP"), "{link}");
+        let addresses = addresses_of(&main);
+        assert!(addresses.contains("10.64.0.2/32"), "{addresses}");
+    }
+
+    #[test]
+    fn a_net_whose_interface_has_no_ipv6_is_set_all_the_same_in_a_namespace_of_its_own() {
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_a_net_whose_interface_has_no_ipv6_is_set_all_the_same"
             ),
             "the test failed inside a namespace of its own"
         );
