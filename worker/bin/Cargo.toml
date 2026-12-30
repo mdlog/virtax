@@ -33,6 +33,7 @@ virtax-images.workspace = true
 virtax-init-proto.workspace = true
 virtax-machine.workspace = true
 virtax-network = { path = "../network" }
+virtax-network-maps.workspace = true
 opentelemetry.workspace = true
 tower.workspace = true
 tracing-opentelemetry.workspace = true

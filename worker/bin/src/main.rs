@@ -1265,10 +1265,19 @@ async fn serve<C: cluster::Cluster>(
             .into_iter()
             .map(|server| SocketAddr::new(server.into(), dns::PORT))
             .collect();
+        // The prefix of a worker that carries IPv6, not the one it was
+        // given: a name is answered with no address its asker cannot reach.
+        let prefix = network.as_ref().and_then(|network| {
+            network
+                .lock()
+                .expect("the network is not poisoned")
+                .ipv6_prefix()
+        });
         dns::serve(
             gateway,
             speaks.is_some().then(|| virtax_network::DEVICE.to_owned()),
             upstream,
+            prefix,
             cluster.clone(),
             stop.clone(),
         )

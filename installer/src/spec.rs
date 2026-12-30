@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
@@ -325,6 +325,81 @@ impl ControlNode {
     }
 }
 
+/// The first 64 bits of every machine's IPv6 address (`ipv6_prefix`), written as the block they are of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Ipv6Prefix(Ipv6Addr);
+
+impl TryFrom<String> for Ipv6Prefix {
+    type Error = String;
+
+    fn try_from(said: String) -> Result<Self, Self::Error> {
+        let wrong = |why: &str| {
+            format!(
+                "a worker's ipv6_prefix is {said:?}, {why}: it is the first 64 bits of every machine's IPv6 address, written as a block with nothing set after them, such as \"fd5a:172b:1::/64\""
+            )
+        };
+        let Some((address, "64")) = said.split_once('/') else {
+            return Err(wrong("which is not a /64"));
+        };
+        let Ok(address) = address.parse::<Ipv6Addr>() else {
+            return Err(wrong("whose address is not an IPv6 address"));
+        };
+        let octets = address.octets();
+        if octets[8..] != [0; 8] {
+            return Err(wrong("which has bits set after its first 64"));
+        }
+        // What no machine's address is made under: the worker lets nothing with such an address out.
+        let link_local = octets[0] == 0xfe && octets[1] & 0xc0 == 0x80;
+        if link_local || octets[0] == 0xff || octets[..8] == [0; 8] {
+            return Err(wrong(
+                "under which no machine has an address of its own (it is link-local, multicast or all zero)",
+            ));
+        }
+        Ok(Self(address))
+    }
+}
+
+/// As the worker's `--ipv6-prefix` takes it.
+impl std::fmt::Display for Ipv6Prefix {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}/64", self.0)
+    }
+}
+
+/// How what machines send to the outside over IPv6 leaves (`ipv6_outside`): under the worker's own address, or
+/// under each machine's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum Ipv6Outside {
+    Nat,
+    Direct,
+}
+
+impl TryFrom<String> for Ipv6Outside {
+    type Error = String;
+
+    fn try_from(said: String) -> Result<Self, Self::Error> {
+        match said.as_str() {
+            "nat" => Ok(Self::Nat),
+            "direct" => Ok(Self::Direct),
+            _ => Err(format!(
+                "a worker's ipv6_outside is {said:?}: it is \"nat\" (what machines send to the outside over IPv6 leaves under the worker's own address, as when it is left out) or \"direct\" (it leaves under each machine's own address, which the outside sends to the workers' card)"
+            )),
+        }
+    }
+}
+
+impl Ipv6Outside {
+    /// As the worker's `--ipv6-outside` takes it.
+    pub const fn as_flag(self) -> &'static str {
+        match self {
+            Self::Nat => "nat",
+            Self::Direct => "direct",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerNode {
@@ -336,6 +411,13 @@ pub struct WorkerNode {
     pub listen: Option<IpAddr>,
     /// Outbound network interface for VM egress NAT (e.g. "eth0", "ens3")
     pub outside: Option<String>,
+    /// The first 64 bits of every machine's IPv6 address, the same on every worker (`--ipv6-prefix`); left out,
+    /// machines have no IPv6
+    pub ipv6_prefix: Option<Ipv6Prefix>,
+    /// How machines' IPv6 leaves for the outside: `"nat"` (default) or `"direct"` (`--ipv6-outside`)
+    pub ipv6_outside: Option<Ipv6Outside>,
+    /// The card machines' IPv6 leaves by, where it is not `outside` (`--ipv6-card`)
+    pub ipv6_card: Option<String>,
     /// Number of VMM processes started in advance on this worker (defaults to 2)
     pub spare: Option<u32>,
     /// Memory overcommit ratio (`>= 1.0`, or `"disabled"`; when left out, `2.0` on a worker with `put_away` and `1.0`
@@ -760,6 +842,7 @@ impl ClusterSpec {
                     &format!("worker '{}''s outside interface", node.name),
                 )?;
             }
+            check_ipv6(node)?;
             if let Some(scratch) = &node.scratch {
                 check_non_empty(scratch, "worker.scratch", &node.name)?;
                 check_carried(scratch, &format!("worker '{}''s scratch", node.name))?;
@@ -944,6 +1027,7 @@ impl ClusterSpec {
         }
 
         check_file_pools(&self.worker)?;
+        check_one_ipv6_prefix(&self.worker)?;
         check_buckets(&self.worker)?;
         check_machines_block(self, &[])?;
         check_evpn(self)?;
@@ -1433,6 +1517,62 @@ fn check_file_pools(workers: &[WorkerNode]) -> Result<()> {
         workers.len(),
         files.join(", ")
     )
+}
+
+/// A worker whose machines have IPv6 names the card it leaves for the outside by, its own or the one IPv4 leaves
+/// by; a worker that says how IPv6 leaves, and gives its machines none, is refused and not read as if it had said
+/// nothing.
+fn check_ipv6(node: &WorkerNode) -> Result<()> {
+    if let Some(card) = &node.ipv6_card {
+        check_non_empty(card, "worker.ipv6_card", &node.name)?;
+        check_carried(card, &format!("worker '{}''s ipv6_card", node.name))?;
+    }
+    let Some(prefix) = node.ipv6_prefix else {
+        for (key, said) in [
+            ("ipv6_outside", node.ipv6_outside.is_some()),
+            ("ipv6_card", node.ipv6_card.is_some()),
+        ] {
+            if said {
+                bail!(
+                    "worker '{}' sets {key} and no ipv6_prefix: its machines have IPv6 only under a prefix, so {key} would say nothing; set ipv6_prefix, or leave {key} out",
+                    node.name
+                );
+            }
+        }
+        return Ok(());
+    };
+    if node.ipv6_card.is_none() && node.outside.is_none() {
+        bail!(
+            "worker '{}' sets ipv6_prefix = \"{prefix}\" and names no card: what its machines send to the outside over IPv6 leaves by ipv6_card, or by outside when ipv6_card is left out; give the worker one of them",
+            node.name
+        );
+    }
+    Ok(())
+}
+
+/// Every worker's machines have their IPv6 addresses under one prefix, or no worker's have any: a machine's
+/// address is made of the prefix and stays the machine's on whichever worker it runs, and a worker takes for a
+/// machine's only an address under its own prefix.
+fn check_one_ipv6_prefix(workers: &[WorkerNode]) -> Result<()> {
+    let Some((first, prefix)) = workers
+        .iter()
+        .find_map(|node| node.ipv6_prefix.map(|prefix| (node, prefix)))
+    else {
+        return Ok(());
+    };
+    for node in workers {
+        let own = match node.ipv6_prefix {
+            Some(own) if own == prefix => continue,
+            Some(own) => format!("sets ipv6_prefix = \"{own}\""),
+            None => String::from("sets no ipv6_prefix"),
+        };
+        bail!(
+            "worker '{}' sets ipv6_prefix = \"{prefix}\" and worker '{}' {own}: every worker of a cluster has the same ipv6_prefix, since a machine's IPv6 address is made of it and stays the machine's on whichever worker it runs; say it once for every worker under [cluster.worker]",
+            first.name,
+            node.name
+        );
+    }
+    Ok(())
 }
 
 fn check_move_still(still: Option<f64>, at_most: Option<f64>) -> Result<()> {

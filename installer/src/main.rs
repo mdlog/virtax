@@ -36,6 +36,10 @@ mod holders;
 mod holders_tests;
 #[cfg(test)]
 mod ingress_answers_tests;
+#[cfg(all(test, unix))]
+mod ipv6_forward_tests;
+#[cfg(test)]
+mod ipv6_tests;
 mod issuer;
 #[cfg(test)]
 mod join_tests;

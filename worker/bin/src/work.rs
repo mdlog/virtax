@@ -1220,6 +1220,11 @@ struct Shared<C, P> {
     /// Whether the last look could not read the table back: said once,
     /// until a look reads it again.
     outside_unread: AtomicBool,
+    /// The same of the table for the machines' IPv6.
+    ipv6_unread: AtomicBool,
+    /// When the machines that asked for a router over IPv6 were last said
+    /// its advertisement again.
+    advertised: Mutex<Option<Instant>>,
     routed: Mutex<Option<virtax_network::Routes>>,
     /// The addresses whose connections are to be forgotten, and where the
     /// network's maps are pinned: both used without the network's lock.
@@ -2360,6 +2365,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             // host took away is put back within a look.
             None => self.look_applies.store(true, Ordering::SeqCst),
         }
+        self.look_at_ipv6(network);
+        self.advertise_again(network);
         let written = network
             .lock()
             .expect("the network is not poisoned")
@@ -2390,6 +2397,94 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     tracing::warn!(%card, "the outside card's table cannot be read back, so a table wiped behind the worker is not found: {error:#}");
                 }
             }
+        }
+    }
+
+    /// Beside the look at the outside card's table: whether the host still
+    /// has what the worker wrote for its machines' IPv6, read with no lock
+    /// held, and written again under it when something else on the host
+    /// changed or wiped the table, or the card is another device than it
+    /// was.
+    fn look_at_ipv6(&self, network: &Mutex<virtax_network::Network>) {
+        let written = network
+            .lock()
+            .expect("the network is not poisoned")
+            .ipv6_written();
+        let Some(written) = written else {
+            return;
+        };
+        let held = virtax_network::ipv6_holds(&written);
+        if held.is_ok() && self.ipv6_unread.swap(false, Ordering::SeqCst) {
+            tracing::info!("the table for the machines' IPv6 is read back again");
+        }
+        match held {
+            Ok(true) => {}
+            Ok(false) => {
+                let mut network = network.lock().expect("the network is not poisoned");
+                if network.ipv6_written().as_ref() != Some(&written) {
+                    return;
+                }
+                tracing::warn!(
+                    "the table for the machines' IPv6 is not on the host as the worker wrote it (something else on the host changed or wiped it), or its card is another device than it was: it is written again"
+                );
+                if let Err(error) = network.ipv6_again() {
+                    tracing::error!(
+                        "the table for the machines' IPv6 cannot be written again: {error:#}"
+                    );
+                }
+            }
+            Err(error) => {
+                if !self.ipv6_unread.swap(true, Ordering::SeqCst) {
+                    tracing::warn!(
+                        "the table for the machines' IPv6 cannot be read back, so one wiped behind the worker is not found: {error:#}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Says the router's advertisement again to every machine here that
+    /// asked for a router over IPv6, at most every [`ADVERTISED_EVERY`] and
+    /// once as the worker starts: which machines is taken under the
+    /// network's lock, and each frame is sent out of its machine's tap
+    /// with none held.
+    fn advertise_again(&self, network: &Mutex<virtax_network::Network>) {
+        {
+            let mut advertised = lock(&self.advertised);
+            if advertised.is_some_and(|at| at.elapsed() < ADVERTISED_EVERY) {
+                return;
+            }
+            *advertised = Some(Instant::now());
+        }
+        let due = network
+            .lock()
+            .expect("the network is not poisoned")
+            .advertisements_due();
+        let due = match due {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::warn!(
+                    "the machines that asked for a router over IPv6 cannot be listed, and none is said its advertisement again until the next time: {error:#}"
+                );
+                return;
+            }
+        };
+        let mut unsent = 0usize;
+        for (tap, frame) in &due {
+            // A tap that is down takes no frame, and its machine does not
+            // run to hear one: it asks again as its link comes up, or
+            // hears the next.
+            if let Err(error) = virtax_network::advertise::send(*tap, frame) {
+                tracing::debug!(tap, "the router's advertisement is not sent: {error}");
+                unsent += 1;
+            }
+        }
+        if !due.is_empty() {
+            tracing::debug!(
+                machines = due.len(),
+                unsent,
+                "the router's advertisement is said again to the machines that asked for a router over IPv6"
+            );
         }
     }
 
@@ -2599,6 +2694,12 @@ const OWN_SWEPT_EVERY: Duration = Duration::from_secs(60);
 /// How often the host's outside table is read back: what something else on
 /// the host wiped is written again within this, at the cost of one nft run.
 const OUTSIDE_LOOKED_EVERY: Duration = Duration::from_secs(30);
+
+/// How often a machine that asked for a router over IPv6 is said the
+/// router's advertisement again: it asks once, as its link comes up, and
+/// what it learned of the answer runs out with the lifetimes the answer
+/// gives, each many times this.
+const ADVERTISED_EVERY: Duration = Duration::from_secs(600);
 
 /// A machine found running in `socket`'s vmm, which is not starting now.
 fn found_running(
@@ -4121,6 +4222,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 outside_looked: Mutex::default(),
                 own_swept: Mutex::default(),
                 outside_unread: AtomicBool::new(false),
+                ipv6_unread: AtomicBool::new(false),
+                advertised: Mutex::new(None),
                 routed: Mutex::default(),
                 speaker: None,
                 announced: None,

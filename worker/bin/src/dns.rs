@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Edns, Header, Message, MessageType, Metadata, OpCode, ResponseCode};
-use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{DNSClass, LowerName, Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::BinDecodable;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,6 +17,7 @@ use virtax_cluster::proto as cluster;
 use virtax_machine::proto as model;
 
 use virtax_network::{Scope, Vni};
+use virtax_network_maps::v6;
 
 use crate::cluster::Cluster;
 
@@ -68,6 +69,9 @@ pub struct Directory {
     /// The routed networks with a net of a machine on this worker: those
     /// whose names are answered here, each at its own device.
     here: BTreeSet<Vni>,
+    /// The cluster's IPv6 prefix, where its machines have IPv6: a name is
+    /// then answered with IPv6 addresses too.
+    prefix: Option<v6::Prefix>,
 }
 
 /// The name servers a net may itself reach on the DNS port, over UDP and
@@ -199,6 +203,17 @@ impl Directory {
         self
     }
 
+    /// The directory of a cluster whose machines have IPv6 under `prefix`:
+    /// a name of the cluster's own nets has an IPv6 address for each IPv4
+    /// address it has, the one the net's guest makes of it under the prefix
+    /// ([`v6::global`]). The cluster keeps no such address, so the directory
+    /// holds none either, and with no prefix no name has one.
+    #[must_use]
+    pub fn with_prefix(mut self, prefix: Option<v6::Prefix>) -> Self {
+        self.prefix = prefix;
+        self
+    }
+
     /// The name servers the net of `scope` at `from` may be asked of by
     /// `transport`: none where its rules let it reach none.
     fn asks(
@@ -315,6 +330,16 @@ fn respond(
                 Record::from_rdata(query.name().clone(), TTL, RData::A(A(*address)))
             }),
         );
+    }
+    // Only the cluster's own nets have IPv6: a net of a connected network
+    // hears, as before, that the name has no such record.
+    if let (Scope::Cluster, Some(prefix), RecordType::AAAA | RecordType::ANY) =
+        (scope, &directory.prefix, query.query_type())
+    {
+        response.add_answers(addresses.iter().map(|address| {
+            let address = Ipv6Addr::from(v6::global(prefix, address.octets()));
+            Record::from_rdata(query.name().clone(), TTL, RData::AAAA(AAAA(address)))
+        }));
     }
     encoded(&response, limit)
 }
@@ -683,10 +708,14 @@ fn descriptors() -> io::Result<usize> {
 /// on that routed network's own device, once the network has made it. A
 /// socket hears only what arrives by its device, so a question is answered
 /// in the scope it was asked in, and its answer leaves by the same device.
+/// Where the cluster's machines have IPv6, `prefix` is theirs, and a name of
+/// the cluster's own nets is answered with its IPv6 addresses too; questions
+/// are still heard at the gateway's IPv4 address alone.
 pub async fn serve<C: Cluster>(
     gateway: Ipv4Addr,
     device: Option<String>,
     upstream: Vec<SocketAddr>,
+    prefix: Option<v6::Prefix>,
     cluster: Arc<C>,
     stop: CancellationToken,
 ) {
@@ -695,7 +724,7 @@ pub async fn serve<C: Cluster>(
         return;
     };
     tracing::info!(%at, device = device.as_deref().unwrap_or("any"), ?upstream, "answering names for the machines");
-    let current = follow(cluster, upstream, stop.clone());
+    let current = follow(cluster, upstream, prefix, stop.clone());
     let bounds = Bounds::of_this_host();
     tokio::join!(
         answer(
@@ -901,15 +930,20 @@ async fn bind(
 }
 
 /// The directory as the cluster changes, each net judged against the name
-/// servers `upstream`.
+/// servers `upstream`, and its names with IPv6 addresses under `prefix`
+/// where there is one.
 fn follow<C: Cluster>(
     cluster: Arc<C>,
     upstream: Vec<SocketAddr>,
+    prefix: Option<v6::Prefix>,
     stop: CancellationToken,
 ) -> Current {
     let mut changes = cluster.changes();
     changes.borrow_and_update();
-    let made = move || Arc::new(cluster.directory().with_name_servers(&upstream));
+    let made = move || {
+        let directory = cluster.directory().with_name_servers(&upstream);
+        Arc::new(directory.with_prefix(prefix))
+    };
     let (send, current) = watch::channel(made());
     tokio::spawn(async move {
         loop {
@@ -1312,6 +1346,136 @@ mod tests {
         }
     }
 
+    /// The cluster's prefix in these tests, where its machines have IPv6.
+    const PREFIX: v6::Prefix = [0xfd, 0x5a, 0x17, 0x2b, 0x00, 0x01, 0x00, 0x00];
+
+    #[test]
+    fn under_a_prefix_our_name_is_answered_with_the_ipv6_address_made_of_each_of_its_addresses() {
+        let reply = answered(respond(
+            &directory().with_prefix(Some(PREFIX)),
+            Scope::Cluster,
+            ASKER,
+            &question("DB.", RecordType::AAAA),
+            Transport::Udp,
+        ));
+        assert_eq!(reply.metadata.id, 4242);
+        assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+        assert!(reply.metadata.authoritative);
+        assert_eq!(
+            addresses(&reply),
+            vec!["fd5a:172b:1::aff:fe40:2", "fd5a:172b:1::aff:fe40:3"],
+            "of the nets its addresses are of, in their order: the one that runs and the one paused"
+        );
+        assert!(
+            reply
+                .answers
+                .iter()
+                .all(|record| record.record_type() == RecordType::AAAA && record.ttl == TTL)
+        );
+        assert_eq!(reply.queries.len(), 1);
+    }
+
+    #[test]
+    fn under_a_prefix_any_kind_has_the_addresses_of_both_families_and_the_others_are_as_before() {
+        let directory = directory().with_prefix(Some(PREFIX));
+        let asked = |kind| {
+            answered(respond(
+                &directory,
+                Scope::Cluster,
+                ASKER,
+                &question("db.", kind),
+                Transport::Udp,
+            ))
+        };
+        assert_eq!(
+            addresses(&asked(RecordType::ANY)),
+            vec![
+                "10.64.0.2",
+                "10.64.0.3",
+                "fd5a:172b:1::aff:fe40:2",
+                "fd5a:172b:1::aff:fe40:3"
+            ]
+        );
+        assert_eq!(
+            addresses(&asked(RecordType::A)),
+            vec!["10.64.0.2", "10.64.0.3"]
+        );
+        for kind in [RecordType::MX, RecordType::TXT] {
+            let reply = asked(kind);
+            assert_eq!(
+                reply.metadata.response_code,
+                ResponseCode::NoError,
+                "{kind}"
+            );
+            assert!(reply.answers.is_empty(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn without_a_prefix_no_name_has_an_ipv6_address() {
+        for directory in [directory(), directory().with_prefix(None)] {
+            let asked = |kind| {
+                answered(respond(
+                    &directory,
+                    Scope::Cluster,
+                    ASKER,
+                    &question("db.", kind),
+                    Transport::Udp,
+                ))
+            };
+            let ipv6 = asked(RecordType::AAAA);
+            assert_eq!(ipv6.metadata.response_code, ResponseCode::NoError);
+            assert!(ipv6.answers.is_empty());
+            assert_eq!(
+                addresses(&asked(RecordType::ANY)),
+                vec!["10.64.0.2", "10.64.0.3"]
+            );
+        }
+    }
+
+    /// A prefix shows a net no name it did not hear of before: a name of
+    /// another network, or of none, asked for its IPv6 addresses goes where
+    /// the same name asked for its IPv4 ones goes without a prefix.
+    #[test]
+    fn under_a_prefix_a_name_of_another_network_is_answered_as_it_is_without_one() {
+        let under = directory().with_prefix(Some(PREFIX));
+        for asked in ["only.b.", "example.com.", "db.example.com."] {
+            let before = respond(
+                &directory(),
+                Scope::Cluster,
+                ASKER,
+                &question(asked, RecordType::A),
+                Transport::Udp,
+            );
+            assert_eq!(before, forwarded(&name_servers()), "{asked}");
+            for kind in [RecordType::AAAA, RecordType::ANY, RecordType::A] {
+                assert_eq!(
+                    respond(
+                        &under,
+                        Scope::Cluster,
+                        ASKER,
+                        &question(asked, kind),
+                        Transport::Udp
+                    ),
+                    before,
+                    "{asked} {kind}"
+                );
+            }
+        }
+        let other = answered(respond(
+            &under,
+            Scope::Cluster,
+            Ipv4Addr::new(10, 64, 0, 5),
+            &question("db.", RecordType::AAAA),
+            Transport::Udp,
+        ));
+        assert_eq!(
+            addresses(&other),
+            vec!["fd5a:172b:1::aff:fe40:5"],
+            "a net of the other network hears of its own network's alone"
+        );
+    }
+
     #[test]
     fn another_name_or_a_name_of_another_network_is_forwarded() {
         for asked in ["example.com.", "only.b.", "db.example.com."] {
@@ -1707,6 +1871,37 @@ mod tests {
         }
     }
 
+    /// What a net lets out says nothing of the names of its own network,
+    /// over IPv6 as over IPv4: its machines reach each other whatever it is.
+    #[test]
+    fn under_a_prefix_a_net_that_lets_nothing_out_still_hears_of_its_own_names_ipv6_addresses() {
+        let directory = asking_with(Some(nothing_out())).with_prefix(Some(PREFIX));
+        for transport in [Transport::Udp, Transport::Tcp] {
+            let ours = answered(respond(
+                &directory,
+                Scope::Cluster,
+                ASKER,
+                &question("db.", RecordType::AAAA),
+                transport,
+            ));
+            assert_eq!(ours.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(addresses(&ours), vec!["fd5a:172b:1::aff:fe40:2"]);
+            let outside = answered(respond(
+                &directory,
+                Scope::Cluster,
+                ASKER,
+                &question("example.com.", RecordType::AAAA),
+                transport,
+            ));
+            assert_eq!(
+                outside.metadata.response_code,
+                ResponseCode::NXDomain,
+                "over {transport:?}"
+            );
+            assert!(outside.answers.is_empty());
+        }
+    }
+
     type Said<'a> = (
         model::rule::Action,
         &'a str,
@@ -1967,6 +2162,70 @@ mod tests {
             ));
             assert_eq!(addresses(&own), vec!["10.9.0.8"]);
         }
+    }
+
+    /// Only the cluster's own nets have IPv6. A net of a connected network
+    /// hears of no IPv6 address under a prefix, not even for a name whose
+    /// address a net of the cluster's own has too.
+    #[test]
+    fn under_a_prefix_a_connected_net_hears_of_no_ipv6_address() {
+        let mut connected = machine("mch_con", model::Phase::Running, "net_c", "10.9.0.7", &[]);
+        let mut neighbour = machine(
+            "mch_nb",
+            model::Phase::Running,
+            "net_c",
+            "10.9.0.8",
+            &["peer"],
+        );
+        for placed in [&mut connected, &mut neighbour] {
+            if let Some(model::device::Kind::Net(net)) = placed
+                .shape
+                .as_mut()
+                .and_then(|shape| shape.devices.first_mut())
+                .and_then(|device| device.kind.as_mut())
+            {
+                net.scope = Some(10042);
+            }
+        }
+        let own = machine("mch_own", model::Phase::Running, "net_a", "10.9.0.7", &[]);
+        let named = machine(
+            "mch_db",
+            model::Phase::Running,
+            "net_a",
+            "10.9.0.8",
+            &["peer"],
+        );
+        let directory = Directory::new(
+            &crate::machines_held::with(
+                cluster::State::default(),
+                vec![connected, neighbour, own, named],
+            ),
+            "worker-0",
+        )
+        .with_name_servers(&name_servers())
+        .with_prefix(Some(PREFIX));
+        let shared = Ipv4Addr::new(10, 9, 0, 7);
+        let asked = |scope, kind| {
+            answered(respond(
+                &directory,
+                scope,
+                shared,
+                &question("peer.", kind),
+                Transport::Udp,
+            ))
+        };
+        let scope = Scope::Evpn(Vni::new(10042).expect("a number"));
+        let none = asked(scope, RecordType::AAAA);
+        assert_eq!(none.metadata.response_code, ResponseCode::NoError);
+        assert!(none.answers.is_empty());
+        for kind in [RecordType::A, RecordType::ANY] {
+            assert_eq!(addresses(&asked(scope, kind)), vec!["10.9.0.8"], "{kind}");
+        }
+        assert_eq!(
+            addresses(&asked(Scope::Cluster, RecordType::AAAA)),
+            vec!["fd5a:172b:1::aff:fe09:8"],
+            "the cluster's own net at the same address hears of its own network's"
+        );
     }
 
     #[test]

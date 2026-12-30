@@ -16,14 +16,32 @@ const NESTED: u16 = 0x8000;
 /// A dump's message of one UDP connection from `source` to `destination`,
 /// in zone `zone` when given, as the kernel writes it.
 fn message(source: Ipv4Addr, destination: Ipv4Addr, zone: Option<u16>) -> (Vec<u8>, Vec<u8>) {
-    let ip = attribute(
-        CTA_TUPLE_IP | NESTED,
+    message_of(
+        AF_INET,
         &[
             attribute(CTA_IP_V4_SRC, &source.octets()),
             attribute(CTA_IP_V4_DST, &destination.octets()),
         ]
         .concat(),
-    );
+        zone,
+    )
+}
+
+/// As [`message`], of a connection over IPv6.
+fn message6(source: Ipv6Addr, destination: Ipv6Addr, zone: Option<u16>) -> (Vec<u8>, Vec<u8>) {
+    message_of(
+        AF_INET6,
+        &[
+            attribute(CTA_IP_V6_SRC, &source.octets()),
+            attribute(CTA_IP_V6_DST, &destination.octets()),
+        ]
+        .concat(),
+        zone,
+    )
+}
+
+fn message_of(family: u8, addresses: &[u8], zone: Option<u16>) -> (Vec<u8>, Vec<u8>) {
+    let ip = attribute(CTA_TUPLE_IP | NESTED, addresses);
     let proto = attribute(
         2 | NESTED,
         &[
@@ -40,7 +58,7 @@ fn message(source: Ipv4Addr, destination: Ipv4Addr, zone: Option<u16>) -> (Vec<u
     let reply = attribute(2 | NESTED, &[ip, proto].concat());
     let zone = zone.map(|zone| attribute(CTA_ZONE, &zone.to_be_bytes()));
     let mut names = original.clone();
-    let mut body = vec![AF_INET, 0, 0, 0];
+    let mut body = vec![family, 0, 0, 0];
     body.extend_from_slice(&original);
     body.extend_from_slice(&reply);
     if let Some(zone) = &zone {
@@ -73,8 +91,32 @@ fn a_tracked_connection_is_read_by_its_original_tuple_and_kept_whole_to_delete()
         assert_eq!(
             tracked_of(&body[NFGENMSG..]),
             Some(Tracked {
-                source,
-                destination,
+                source: source.into(),
+                destination: destination.into(),
+                names,
+            }),
+            "zone {zone:?}"
+        );
+    }
+}
+
+/// A connection over IPv6 is read by its original tuple as one over IPv4
+/// is, and kept whole to be deleted in its own family.
+#[test]
+fn a_tracked_connection_over_ipv6_is_read_by_its_original_tuple_and_kept_whole_to_delete() {
+    let source: Ipv6Addr = "fd5a:172b:1::aff:fe40:6".parse().expect("an address");
+    let destination: Ipv6Addr = "2001:db8::2".parse().expect("an address");
+    for zone in [None, Some(3)] {
+        let (bytes, names) = message6(source, destination, zone);
+        let read = messages(&bytes).expect("it reads");
+        assert_eq!(read.len(), 1);
+        let (_, _, body) = read[0];
+        assert_eq!(body[0], AF_INET6);
+        assert_eq!(
+            tracked_of(&body[NFGENMSG..]),
+            Some(Tracked {
+                source: source.into(),
+                destination: destination.into(),
                 names,
             }),
             "zone {zone:?}"
