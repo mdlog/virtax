@@ -162,6 +162,14 @@ pub(crate) fn pass_ipv6_on(device: &str, card: Option<&str>, answers: bool) {
     }
 }
 
+/// Whether the host chooses what it sends out by the device numbered
+/// `index` from among that device's own addresses alone
+/// (`use_oif_addrs_only`), and so never from an address of another device.
+pub(crate) fn chooses_among_its_own(index: u32) -> bool {
+    name(index)
+        .is_some_and(|device| setting6(&device, "use_oif_addrs_only").as_deref() == Some("1"))
+}
+
 /// Sets the host's setting `name` of IPv6 for `device` to 1 where it is not
 /// 1 already, and says whether it is 1 now: a setting the kernel does not
 /// have is not.

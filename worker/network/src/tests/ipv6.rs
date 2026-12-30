@@ -7,6 +7,7 @@ use std::net::Ipv6Addr;
 use virtax_network_maps::v6;
 
 use super::*;
+use crate::netlink::Route6;
 use crate::{Ipv6, Ipv6Outside};
 
 const PREFIX: v6::Prefix = [0xfd, 0x5a, 0x17, 0x2b, 0, 1, 0, 0];
@@ -388,6 +389,17 @@ fn prefix6() -> Ipv6Addr {
     "fd5a:172b:1::".parse().expect("an address")
 }
 
+/// The route to every machine as a worker that translates their addresses
+/// keeps it.
+fn to_the_machines() -> Route6 {
+    Route6 {
+        destination: prefix6(),
+        length: 64,
+        mtu: Some(1450),
+        source: Some(gateway6()),
+    }
+}
+
 fn setting6(device: &str, name: &str) -> String {
     std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{device}/{name}"))
         .unwrap_or_default()
@@ -547,9 +559,24 @@ fec00000000000000000000000000000 40 00000000000000000000000000000000 00 00000000
     assert!(system::routers_lost_to_forwarding("", |_| None).is_empty());
 }
 
+/// What `ip -6` says to `arguments`.
+fn ip6(arguments: &[&str]) -> String {
+    let done = std::process::Command::new("ip")
+        .arg("-6")
+        .args(arguments)
+        .output()
+        .expect("ip runs");
+    assert!(
+        done.status.success(),
+        "ip -6 {arguments:?}: {}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    String::from_utf8_lossy(&done.stdout).into_owned()
+}
+
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
-fn an_ipv6_address_and_a_route_with_its_largest_packet_are_added_listed_and_removed() {
+fn an_ipv6_address_and_a_route_with_its_largest_packet_and_source_are_added_listed_and_removed() {
     isolated("ipv6-netlink", |_| {
         let mut netlink = Netlink::open().expect("a netlink socket");
         netlink.make_pair("vx-six-a", "vx-six-b").expect("a pair");
@@ -558,29 +585,84 @@ fn an_ipv6_address_and_a_route_with_its_largest_packet_are_added_listed_and_remo
         let address = gateway6();
         netlink.add_address6(index, address).expect("added");
         netlink.add_address6(index, address).expect("added again");
-        assert_eq!(netlink.addresses6(index).expect("addresses"), [address]);
-        netlink
-            .add_route6(index, prefix6(), 64, 1450)
-            .expect("routed");
-        netlink
-            .add_route6(index, prefix6(), 64, 1450)
-            .expect("routed again");
-        assert_eq!(netlink.routes6(index).expect("routes"), [(prefix6(), 64)]);
-        let shown = std::process::Command::new("ip")
-            .args(["-6", "route", "show", "dev", "vx-six-a", "proto", "157"])
-            .output()
-            .expect("ip runs");
-        let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
-        assert!(
-            shown.contains("fd5a:172b:1::/64") && shown.contains("mtu 1450"),
-            "{shown}"
+        assert_eq!(
+            netlink.addresses6(index).expect("addresses"),
+            [(address, true)],
+            "the device's own, and never the host's choice to send from"
+        );
+        assert!(!netlink.sends_from6(index).expect("read"));
+        let route = to_the_machines();
+        netlink.add_route6(index, &route).expect("routed");
+        netlink.add_route6(index, &route).expect("routed again");
+        assert_eq!(netlink.routes6(index).expect("routes"), [route]);
+        // Another largest packet takes the place of the first.
+        let smaller = Route6 {
+            mtu: Some(1400),
+            ..route
+        };
+        netlink.add_route6(index, &smaller).expect("routed anew");
+        assert_eq!(netlink.routes6(index).expect("routes"), [smaller]);
+        netlink.add_route6(index, &route).expect("routed as before");
+        assert_eq!(netlink.routes6(index).expect("routes"), [route]);
+        // The route loses its source with the address, and says so when
+        // read back.
+        netlink.remove_address6(index, address).expect("removed");
+        assert!(netlink.addresses6(index).expect("addresses").is_empty());
+        assert_eq!(
+            netlink.routes6(index).expect("routes"),
+            [Route6 {
+                source: None,
+                ..route
+            }]
         );
         netlink
             .remove_route6(index, prefix6(), 64)
             .expect("unrouted");
         assert!(netlink.routes6(index).expect("routes").is_empty());
-        netlink.remove_address6(index, address).expect("removed");
-        assert!(netlink.addresses6(index).expect("addresses").is_empty());
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_host_sends_from_the_gateways_address_to_a_machine_and_never_elsewhere() {
+    isolated("ipv6-source", |_| {
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink.make_pair("vx-six-a", "vx-six-b").expect("a pair");
+        netlink.make_pair("vx-six-c", "vx-six-d").expect("a card");
+        for device in ["vx-six-a", "vx-six-b", "vx-six-c", "vx-six-d"] {
+            let index = system::index(device).expect("the device");
+            netlink.set(index, Change::Up).expect("up");
+        }
+        let index = system::index("vx-six-a").expect("the device");
+        let card = system::index("vx-six-c").expect("the card");
+        let gateway = gateway6();
+        netlink.add_address6(index, gateway).expect("added");
+        netlink
+            .add_route6(index, &to_the_machines())
+            .expect("routed");
+        let to_a_machine = ip6(&["route", "get", "fd5a:172b:1::aff:fe00:2"]);
+        assert!(
+            to_a_machine.contains(&format!("src {gateway} ")),
+            "{to_a_machine}"
+        );
+        // A card with an address of global scope, and two ways out: by the
+        // card, and by the very device that has the gateway's address.
+        assert!(!netlink.sends_from6(card).expect("read"));
+        ip6(&[
+            "addr",
+            "add",
+            "2001:db8:5::1/64",
+            "dev",
+            "vx-six-c",
+            "nodad",
+        ]);
+        ip6(&["route", "add", "2001:db8:8::/64", "dev", "vx-six-c"]);
+        ip6(&["route", "add", "2001:db8:9::/64", "dev", "vx-six-a"]);
+        assert!(netlink.sends_from6(card).expect("read"));
+        for elsewhere in ["2001:db8:8::8", "2001:db8:9::9"] {
+            let chosen = ip6(&["route", "get", elsewhere]);
+            assert!(chosen.contains("src 2001:db8:5::1 "), "{chosen}");
+        }
     });
 }
 
@@ -610,11 +692,11 @@ fn a_worker_given_a_prefix_sets_the_host_up_to_carry_ipv6_to_its_machines_and_ou
         }
         assert_eq!(
             network.netlink.addresses6(device).expect("addresses"),
-            [gateway6()]
+            [(gateway6(), true)]
         );
         assert_eq!(
             network.netlink.routes6(device).expect("routes"),
-            [(prefix6(), 64)]
+            [to_the_machines()]
         );
         assert_eq!(setting6(DEVICE, "forwarding"), "1");
         if Path::new("/proc/sys/net/ipv6/conf/all/force_forwarding").exists() {
@@ -641,7 +723,34 @@ fn a_worker_given_a_prefix_sets_the_host_up_to_carry_ipv6_to_its_machines_and_ou
         network.apply(&Routes::default()).expect("applied");
         assert_eq!(
             network.netlink.routes6(device).expect("routes"),
-            [(prefix6(), 64)]
+            [to_the_machines()]
+        );
+        // An address the host may choose in the place of the worker's, with
+        // which the route lost its source, is put right as well.
+        network
+            .netlink
+            .remove_address6(device, gateway6())
+            .expect("taken away behind the worker");
+        ip6(&[
+            "addr",
+            "add",
+            &format!("{}/128", gateway6()),
+            "dev",
+            DEVICE,
+            "nodad",
+        ]);
+        assert_eq!(
+            network.netlink.addresses6(device).expect("addresses"),
+            [(gateway6(), false)]
+        );
+        network.apply(&Routes::default()).expect("applied");
+        assert_eq!(
+            network.netlink.addresses6(device).expect("addresses"),
+            [(gateway6(), true)]
+        );
+        assert_eq!(
+            network.netlink.routes6(device).expect("routes"),
+            [to_the_machines()]
         );
         // A table wiped behind the worker is found and written again.
         nft(&["flush", "ruleset"]).expect("wiped");

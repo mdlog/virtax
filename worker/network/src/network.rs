@@ -19,7 +19,7 @@ use virtax_network_maps::{
 
 use crate::entries::{self, Located};
 use crate::here::{self, Nodes, Watch};
-use crate::netlink::{AddressChanges, Change, Kind, Netlink};
+use crate::netlink::{AddressChanges, Change, Kind, Netlink, Route6};
 use crate::system;
 use crate::{
     CardName, ConnectedRoute, Connections, Edge, Endpoint, Error, HostKind, Ipv6, Ipv6Outside,
@@ -1263,6 +1263,19 @@ impl Network {
             card.map(CardName::as_str),
             ipv6.outside == Ipv6Outside::Direct,
         );
+        // Whatever the host sends out by the card, of itself or for a
+        // machine whose address it translates, it sends from an address of
+        // global scope where it has one, on whatever device. The gateway's
+        // is never its choice while the card has one of its own.
+        if let Some(card) = self.card6
+            && !system::chooses_among_its_own(card)
+            && let Ok(false) = self.netlink.sends_from6(card)
+        {
+            warn!(
+                card = system::name(card).unwrap_or_default(),
+                "the card has no IPv6 address of global scope, so the host sends to the outside from the gateway's address under the machines' prefix, which nothing outside answers: what the host sends over IPv6, and what its machines send, gets no answer. Give the card such an address, or have the host choose among the card's own addresses alone (net.ipv6.conf.CARD.use_oif_addrs_only=1); the worker does not change it"
+            );
+        }
         self.keep_ipv6();
     }
 
@@ -1288,39 +1301,51 @@ impl Network {
     }
 
     /// The gateway's own address under the prefix on the worker's device,
-    /// which the host answers a machine from and sends to one from, and no
-    /// other; and the route to every machine by that device, nothing
-    /// larger than the machines' devices take, where the prefix is the
-    /// cluster's alone.
+    /// and no other: the one the host sends to a machine from, as the
+    /// routes to the machines say, and never chooses to send elsewhere
+    /// from. And the route to every machine by that device, nothing larger
+    /// than the machines' devices take, where the prefix is the cluster's
+    /// alone. A route that is not as it is wanted (another largest packet
+    /// from an earlier run, its source lost with the address) is put in
+    /// its place again.
     fn bring_ipv6(&mut self, ipv6: &Ipv6) -> Result<(), Error> {
         let gateway = Ipv6Addr::from(maps::v6::global(
             &ipv6.prefix,
             self.settings.gateway.octets(),
         ));
         let held = self.netlink.addresses6(self.device)?;
-        if !held.contains(&gateway) {
+        if !held.contains(&(gateway, true)) {
             self.netlink.add_address6(self.device, gateway)?;
         }
-        for address in held.into_iter().filter(|held| *held != gateway) {
+        for (address, _) in held.into_iter().filter(|(held, _)| *held != gateway) {
             self.netlink.remove_address6(self.device, address)?;
         }
-        let wanted: BTreeSet<(Ipv6Addr, u8)> = match ipv6.outside {
+        let to = |destination: Ipv6Addr, length: u8| Route6 {
+            destination,
+            length,
+            mtu: Some(u32::from(self.settings.mtu)),
+            source: Some(gateway),
+        };
+        let wanted: BTreeSet<Route6> = match ipv6.outside {
             Ipv6Outside::Nat => {
                 let mut every = [0; 16];
                 every[..8].copy_from_slice(&ipv6.prefix);
-                BTreeSet::from([(Ipv6Addr::from(every), 64)])
+                BTreeSet::from([to(Ipv6Addr::from(every), 64)])
             }
             Ipv6Outside::Direct => BTreeSet::new(),
         };
-        let routed: BTreeSet<(Ipv6Addr, u8)> =
-            self.netlink.routes6(self.device)?.into_iter().collect();
-        for (destination, length) in wanted.difference(&routed) {
-            self.netlink
-                .add_route6(self.device, *destination, *length, self.settings.mtu)?;
+        let routed: BTreeSet<Route6> = self.netlink.routes6(self.device)?.into_iter().collect();
+        for route in wanted.difference(&routed) {
+            self.netlink.add_route6(self.device, route)?;
         }
-        for (destination, length) in routed.difference(&wanted) {
+        let stays = |route: &Route6| {
+            wanted.iter().any(|wanted| {
+                (wanted.destination, wanted.length) == (route.destination, route.length)
+            })
+        };
+        for route in routed.iter().filter(|route| !stays(route)) {
             self.netlink
-                .remove_route6(self.device, *destination, *length)?;
+                .remove_route6(self.device, route.destination, route.length)?;
         }
         Ok(())
     }
@@ -1330,12 +1355,12 @@ impl Network {
     /// cannot be taken away is said and left.
     fn leave_ipv6(&mut self) {
         let left = outside::remove6().and_then(|()| {
-            for address in self.netlink.addresses6(self.device)? {
-                self.netlink.remove_address6(self.device, address)?;
-            }
-            for (destination, length) in self.netlink.routes6(self.device)? {
+            for route in self.netlink.routes6(self.device)? {
                 self.netlink
-                    .remove_route6(self.device, destination, length)?;
+                    .remove_route6(self.device, route.destination, route.length)?;
+            }
+            for (address, _) in self.netlink.addresses6(self.device)? {
+                self.netlink.remove_address6(self.device, address)?;
             }
             Ok(())
         });
