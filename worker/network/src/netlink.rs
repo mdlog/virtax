@@ -13,6 +13,9 @@ use netlink_packet_route::link::{
     AfSpecInet6, AfSpecUnspec, In6AddrGenMode, InfoData, InfoGeneve, InfoKind, InfoVxlan,
     LinkAttribute, LinkFlags, LinkInfo, LinkMessage,
 };
+use netlink_packet_route::neighbour::{
+    NeighbourAddress, NeighbourAttribute, NeighbourFlags, NeighbourMessage,
+};
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteMessage, RouteMetric, RouteProtocol, RouteScope, RouteType,
 };
@@ -811,6 +814,79 @@ impl Netlink {
         self.ack(
             || format!("removing the route of {destination}/{length}"),
             RouteNetlinkMessage::DelRoute(Self::route6(index, destination, length)),
+            0,
+        )
+    }
+
+    /// The addresses the host answers a link's neighbours for in the place
+    /// of machines, each with the device it answers on: the proxy entries
+    /// of virtax's own, on whatever device.
+    pub(crate) fn proxies6(&mut self) -> Result<Vec<(u32, Ipv6Addr)>, Error> {
+        let mut request = NeighbourMessage::default();
+        request.header.family = AddressFamily::Inet6;
+        // The kernel lists its proxy entries, and no neighbour, to a request
+        // whose flags are this one alone.
+        request.header.flags = NeighbourFlags::Proxy;
+        let answers = self.dump(
+            "reading the addresses answered for",
+            RouteNetlinkMessage::GetNeighbour(request),
+        )?;
+        Ok(answers
+            .into_iter()
+            .filter_map(|answer| match answer {
+                RouteNetlinkMessage::NewNeighbour(neighbour)
+                    if neighbour.header.flags.contains(NeighbourFlags::Proxy)
+                        && neighbour
+                            .attributes
+                            .contains(&NeighbourAttribute::Protocol(RouteProtocol::from(OURS))) =>
+                {
+                    let index = neighbour.header.ifindex;
+                    neighbour
+                        .attributes
+                        .into_iter()
+                        .find_map(|attribute| match attribute {
+                            NeighbourAttribute::Destination(NeighbourAddress::Inet6(address)) => {
+                                Some((index, address))
+                            }
+                            _ => None,
+                        })
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
+    fn proxy6(index: u32, address: Ipv6Addr) -> NeighbourMessage {
+        let mut neighbour = NeighbourMessage::default();
+        neighbour.header.family = AddressFamily::Inet6;
+        neighbour.header.ifindex = index;
+        neighbour.header.flags = NeighbourFlags::Proxy;
+        neighbour
+            .attributes
+            .push(NeighbourAttribute::Destination(NeighbourAddress::Inet6(
+                address,
+            )));
+        neighbour
+            .attributes
+            .push(NeighbourAttribute::Protocol(RouteProtocol::from(OURS)));
+        neighbour
+    }
+
+    /// Has device `index` answer its link's neighbours that ask who has
+    /// `address` with its own hardware address: a machine here has it,
+    /// behind the worker's device.
+    pub(crate) fn add_proxy6(&mut self, index: u32, address: Ipv6Addr) -> Result<(), Error> {
+        self.ack(
+            || format!("answering for {address} on device {index}"),
+            RouteNetlinkMessage::NewNeighbour(Self::proxy6(index, address)),
+            NLM_F_CREATE | NLM_F_REPLACE,
+        )
+    }
+
+    pub(crate) fn remove_proxy6(&mut self, index: u32, address: Ipv6Addr) -> Result<(), Error> {
+        self.ack(
+            || format!("no longer answering for {address} on device {index}"),
+            RouteNetlinkMessage::DelNeighbour(Self::proxy6(index, address)),
             0,
         )
     }

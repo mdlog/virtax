@@ -113,7 +113,10 @@ pub(crate) fn routers_lost_to_forwarding(
 /// device that forwards alone. A write of either `forwarding` has the
 /// kernel let go the router it heard of by itself, and a card that forwards
 /// hears no more of it, unless `accept_ra` is 2 there: on such a host
-/// neither is written.
+/// neither is written. A card that answers is also had to answer for the
+/// addresses the worker names to it (`proxy_ndp`), and at once
+/// (`proxy_delay` 0): both are the worker's to set on the card it was given
+/// for this.
 pub(crate) fn pass_ipv6_on(device: &str, card: Option<&str>, answers: bool) {
     for name in ["all", device].into_iter().chain(card) {
         if setting6(name, "disable_ipv6").as_deref() != Some("0") {
@@ -157,6 +160,24 @@ pub(crate) fn pass_ipv6_on(device: &str, card: Option<&str>, answers: bool) {
             tracing::warn!(
                 device = name,
                 "IPv6 forwarding stays off for this device: machines reach nothing outside over IPv6"
+            );
+        }
+    }
+    if let Some(card) = card.filter(|_| answers) {
+        if !set6(card, "proxy_ndp") {
+            tracing::warn!(
+                card,
+                "the card cannot be had to answer its link's neighbours for the machines (net.ipv6.conf.CARD.proxy_ndp): nothing on the card's link reaches a machine over IPv6"
+            );
+        }
+        // The kernel waits up to this long before it answers for another,
+        // and a neighbour's first packets to a machine wait with it.
+        let delay = format!("/proc/sys/net/ipv6/neigh/{card}/proxy_delay");
+        let waits = std::fs::read_to_string(&delay).map_or(true, |delay| delay.trim() != "0");
+        if waits && std::fs::write(&delay, "0").is_err() {
+            tracing::warn!(
+                card,
+                "the card answers its link's neighbours for the machines only after a wait (net.ipv6.neigh.CARD.proxy_delay cannot be set to 0): the first packets to a machine wait as long"
             );
         }
     }
