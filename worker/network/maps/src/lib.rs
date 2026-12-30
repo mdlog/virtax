@@ -653,11 +653,12 @@ pub mod reason {
     /// bearing a machine's address at a worker off a single node: no
     /// machine's, whatever a from says.
     pub const MACHINES_ADDRESS_FROM_OUTSIDE: u32 = 33;
-    /// Neighbour discovery a machine has no business sending or that asks
-    /// what the worker does not answer: an advertisement, a redirect, a
-    /// solicitation with a hop limit below 255, from the unspecified address
-    /// or for an address the gateway does not stand for; and every other
-    /// multicast packet over IPv6.
+    /// Neighbour discovery the worker carries on to nobody or does not
+    /// answer: every advertisement, the one a machine answers the worker's
+    /// own question with among them, a redirect, a solicitation with a hop
+    /// limit below 255, from the unspecified address or for an address the
+    /// gateway does not stand for; and every other multicast packet over
+    /// IPv6.
     pub const NEIGHBOURS: u32 = 34;
     /// An IPv6 packet from a machine to another whose hop limit ran out.
     pub const HOP_LIMIT: u32 = 35;
