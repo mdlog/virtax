@@ -31,6 +31,9 @@ pub enum Reason {
     NotAnAnswer = reason::NOT_AN_ANSWER,
     NotHandedAcross = reason::NOT_HANDED_ACROSS,
     NotOpened = reason::NOT_OPENED,
+    Neighbours = reason::NEIGHBOURS,
+    HopLimit = reason::HOP_LIMIT,
+    NoWayOut = reason::NO_WAY_OUT,
 }
 
 pub enum Decision {

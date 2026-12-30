@@ -7,8 +7,9 @@ use aya_ebpf::maps::lpm_trie::Key;
 use aya_ebpf::maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray};
 use virtax_fabric_maps::{Reached, Ways};
 use virtax_network_maps::{
-    Address, Back, Block, Blocks, Config, Egress, Fabric, FlowKey, Host, Left, MOST_BLOCKS, Net,
-    Pointed, Published, Range, Scoped, SingleNodeConfig, Tap, Through, Trace, flags, host, most,
+    Address, Back, Block, Blocks, Config, Config6, Egress, Fabric, FlowKey, Host, Left, MOST_BLOCKS, Net,
+    Pointed, Published, Range, Scoped, SingleNodeConfig, Tap, Through, Trace, flags, flags6, host,
+    most,
     own, protocol, reason, scope, single_node_port,
 };
 
@@ -173,6 +174,9 @@ static SEEN: HashMap<Address, u64> = HashMap::pinned(most::NETS, 0);
 #[map(name = "VIRTAX_CONFIG")]
 static CONFIG: Array<Config> = Array::pinned(1, 0);
 
+#[map(name = "VIRTAX_CONFIG6")]
+static CONFIG6: Array<Config6> = Array::pinned(1, 0);
+
 #[map(name = "VIRTAX_TRACE")]
 static TRACE: Array<Trace> = Array::pinned(1, 0);
 
@@ -281,6 +285,12 @@ pub fn answer(key: &FlowKey) -> Option<*const Back> {
 
 pub fn config() -> Option<&'static Config> {
     CONFIG.get(0)
+}
+
+/// What the programs that carry IPv6 are told; none while machines have no
+/// IPv6, as on a worker given no prefix.
+pub fn config6() -> Option<&'static Config6> {
+    CONFIG6.get(0).filter(|config| config.flags & flags6::ON != 0)
 }
 
 pub fn net(address: Address) -> Option<Net> {

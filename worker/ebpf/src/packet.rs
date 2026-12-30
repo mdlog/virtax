@@ -204,6 +204,20 @@ impl Packet {
     }
 }
 
+/// Whether the frame says it carries IPv6, read where it lies, with nothing
+/// pulled and no map looked at: what the IPv6 programs ask first of every
+/// frame, most of which are not theirs.
+#[inline(always)]
+pub fn is_ipv6(ctx: &TcContext) -> bool {
+    let start = ctx.data();
+    if start + ETHERNET > ctx.data_end() {
+        return false;
+    }
+    // SAFETY: the fourteen bytes of the Ethernet header lie between the packet's start and its end, as just checked.
+    let kind = unsafe { *((start + 12) as *const [u8; 2]) };
+    same(&kind, &virtax_network_maps::v6::ETHERTYPE)
+}
+
 pub fn same<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
     let mut at = 0;
     while at < N {

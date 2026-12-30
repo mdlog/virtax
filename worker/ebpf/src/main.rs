@@ -22,6 +22,7 @@ mod from_other_hosts;
 mod from_this_host;
 mod hairpin;
 mod machine;
+mod machine6;
 mod maps;
 mod names;
 mod nodes;
@@ -29,6 +30,7 @@ mod packet;
 mod wrap;
 
 use aya_ebpf::bindings::TC_ACT_SHOT;
+use aya_ebpf::bindings::tcx_action_base::TCX_NEXT;
 use aya_ebpf::macros::classifier;
 use aya_ebpf::programs::TcContext;
 use virtax_network_maps::reason;
@@ -38,6 +40,21 @@ pub fn at_the_machine(ctx: TcContext) -> i32 {
     match maps::config() {
         Some(config) => machine::at_the_machine(ctx, config),
         None => not_configured(),
+    }
+}
+
+/// The program in front of [`at_the_machine`] at a tap, when the cluster has
+/// a prefix: it decides what a machine sends over IPv6 and passes every other
+/// frame on untouched. Without it, or with IPv6 off, [`at_the_machine`] drops
+/// IPv6 as it always did.
+#[classifier]
+pub fn at_the_machine_v6(ctx: TcContext) -> i32 {
+    if !packet::is_ipv6(&ctx) {
+        return TCX_NEXT;
+    }
+    match (maps::config(), maps::config6()) {
+        (Some(config), Some(config6)) => machine6::at_the_machine(ctx, config, config6),
+        _ => TCX_NEXT,
     }
 }
 
