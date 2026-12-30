@@ -1,8 +1,10 @@
 //! What a machine sends over IPv6, decided at its tap.
 //!
 //! A machine's address is its IPv4 address under the cluster's prefix
-//! ([`v6::global`]), so every decision is made with what the maps already
-//! say of that IPv4 address: no map holds an IPv6 address.
+//! ([`v6::global`]), so every decision about a machine is made with what
+//! the maps already say of that IPv4 address: no map holds a machine's IPv6
+//! address. The one map of IPv6 prefixes names what no machine reaches of
+//! the outside.
 
 use aya_ebpf::programs::TcContext;
 use virtax_network_maps::v6::{self, kind};
@@ -66,9 +68,13 @@ fn decide(ctx: &TcContext, config: &Config, config6: &Config6) -> Decision {
         return to_a_machine(frame, ip, config, own);
     }
     // Everything else is for the outside, and goes into the host only when
-    // the host would send it there: no map names the nodes and the host's
-    // own addresses over IPv6, as the maps do over IPv4.
-    if v6::never_outside(&ip.destination) {
+    // the host would send it there. No map names each node and each of the
+    // host's own addresses over IPv6, as the maps do over IPv4: the route
+    // tells the host's own and its neighbours on the outside card's link,
+    // and the worker names the prefixes a machine reaches nothing under
+    // though the route leaves through that card's router, where the
+    // cluster's other nodes and the operator's own network may be.
+    if v6::never_outside(&ip.destination) || maps::never6(&ip.destination) {
         return Decision::Drop(Reason::Node);
     }
     if config6.outside == 0 {

@@ -2,12 +2,14 @@
 //! outside.
 //!
 //! Over IPv4 the maps name the cluster's nodes and the host's own addresses,
-//! and a machine is kept from each. No map holds an IPv6 address, so over
-//! IPv6 the rule is one of shape: a machine's packet goes into the host only
-//! when the host would send it out of the outside card through a router.
-//! What the host would take for itself, send out another way, or hand to a
-//! neighbour on the card's own link, where the cluster's nodes are, never
-//! reaches the host at all.
+//! and a machine is kept from each. Over IPv6 no map names them one by one,
+//! so the rule here is one of shape: a machine's packet goes into the host
+//! only when the host would send it out of the outside card through a
+//! router. What the host would take for itself, send out another way, or
+//! hand to a neighbour on the card's own link, where the cluster's nodes
+//! are, never reaches the host at all. A node the router is the way to has
+//! the shape of the outside: the worker names those by prefix, and the
+//! program at the tap refuses them before it asks here.
 
 use core::mem::size_of;
 

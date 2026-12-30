@@ -128,14 +128,38 @@ pub const NEVER: [(Address6, u8); 1] = [(
     32,
 )];
 
+/// Whether `address` is an IPv4 address under a prefix a translator to IPv4
+/// takes packets for: `64:ff9b::/96`, the one every such translator may
+/// have, or `64:ff9b:1::/48`, kept for those of one site.
+#[inline(always)]
+pub const fn is_translated(address: &Address6) -> bool {
+    if address[0] != 0 || address[1] != 0x64 || address[2] != 0xff || address[3] != 0x9b {
+        return false;
+    }
+    if address[4] == 0 && address[5] == 1 {
+        return true;
+    }
+    let mut at = 4;
+    while at < 12 {
+        if address[at] != 0 {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
 /// Whether nothing a machine sends to `address` may leave the worker for the
 /// outside, wherever the host's routes would take it: the unspecified and
 /// loopback addresses, IPv4 addresses written as IPv6 ones (`::/96`,
-/// `::ffff:0:0/96`, `64:ff9b::/96` is left to the routes), link-local and
-/// multicast ones.
+/// `::ffff:0:0/96`) or put under a translator's prefix (`64:ff9b::/96`,
+/// `64:ff9b:1::/48`), link-local and multicast ones. A machine has IPv4, so
+/// what has an IPv4 address it reaches over IPv4, where its network's rules
+/// name that address: through a translator a rule for IPv4 addresses would
+/// be walked around.
 #[inline(always)]
 pub const fn never_outside(address: &Address6) -> bool {
-    if is_link_local(address) || is_multicast(address) {
+    if is_link_local(address) || is_multicast(address) || is_translated(address) {
         return true;
     }
     let mut at = 0;
@@ -403,6 +427,11 @@ mod tests {
             "febf::1",
             "ff02::1",
             "ff0e::1",
+            "64:ff9b::808:808",
+            "64:ff9b::",
+            "64:ff9b::ffff:ffff",
+            "64:ff9b:1::808:808",
+            "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
         ] {
             let address: Ipv6Addr = text.parse().expect("an address");
             assert!(never_outside(&address.octets()), "{text}");
@@ -410,7 +439,13 @@ mod tests {
         for text in [
             "2001:4860:4860::8888",
             "fd00::1",
-            "64:ff9b::808:808",
+            // Beside the translators' prefixes, not under them.
+            "64:ff9b::1:0:0",
+            "64:ff9b:0:1::808:808",
+            "64:ff9b:2::808:808",
+            "64:ff9a:ffff:ffff:ffff:ffff:ffff:ffff",
+            "64:ff9c::808:808",
+            "164:ff9b::808:808",
             "fec0::1",
             "::1:0:0",
             "100::1",
