@@ -6,6 +6,7 @@ use aya_ebpf::macros::map;
 use aya_ebpf::maps::lpm_trie::Key;
 use aya_ebpf::maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray};
 use virtax_fabric_maps::{Reached, Ways};
+use virtax_network_maps::v6::Address6;
 use virtax_network_maps::{
     Address, Back, Block, Blocks, Config, Config6, Egress, Fabric, FlowKey, Host, Left,
     MOST_BLOCKS, Net, Pointed, Published, Range, Scoped, SingleNodeConfig, Tap, Through, Trace,
@@ -109,6 +110,9 @@ static WIDE: LpmTrie<Address, u8> = LpmTrie::pinned(most::WIDE, 0);
 
 #[map(name = "VIRTAX_WIDE_N")]
 static WIDE_HELD: Array<u32> = Array::pinned(1, 0);
+
+#[map(name = "VIRTAX_NEVER6")]
+static NEVER6: LpmTrie<Address6, u8> = LpmTrie::pinned(most::NEVER6, 0);
 
 #[map(name = "VIRTAX_BY_MADE")]
 static BY_NODES_MADE: Array<u64> = Array::pinned(1, 0);
@@ -416,6 +420,16 @@ pub fn node_kind(address: Address) -> u8 {
 /// asked only while there is one.
 pub fn in_a_wide_range_here(address: Address) -> bool {
     WIDE_HELD.get(0).is_some_and(|held| *held != 0) && WIDE.get(&Key::new(32, address)).is_some()
+}
+
+/// Whether `address` is under a prefix no machine reaches over IPv6 by way
+/// of the outside.
+#[expect(
+    dead_code,
+    reason = "the worker fills the map first: at_the_machine_v6 asks from the next change on"
+)]
+pub fn never6(address: &Address6) -> bool {
+    NEVER6.get(&Key::new(128, *address)).is_some()
 }
 
 pub fn is_service(address: Address) -> bool {

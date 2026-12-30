@@ -118,6 +118,16 @@ pub const fn is_multicast(address: &Address6) -> bool {
     address[0] == 0xff
 }
 
+/// The prefixes no machine reaches over IPv6 on any cluster, before those
+/// its operator names: `fd00:ec2::/32`, where AWS answers an instance over
+/// IPv6 for its metadata (`fd00:ec2::254`), names (`fd00:ec2::253`) and
+/// time (`fd00:ec2::123`), as it does at `169.254.169.254` over IPv4. What
+/// a machine sent there would arrive as the worker's own asking.
+pub const NEVER: [(Address6, u8); 1] = [(
+    [0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    32,
+)];
+
 /// Whether nothing a machine sends to `address` may leave the worker for the
 /// outside, wherever the host's routes would take it: the unspecified and
 /// loopback addresses, IPv4 addresses written as IPv6 ones (`::/96`,
