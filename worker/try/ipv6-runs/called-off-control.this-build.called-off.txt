@@ -1,0 +1,59 @@
+2 line(s) 'the move is called off' in the two journals; 42 row(s) of /data/tmp/virtax-lab2/logs/called-off-control/final2/called-off-control.cD6enO/moves.tsv
+
+=== 13:11:16.674522 on worker-0 (n1): machine mch_7665f1f9a9e26afb7cec to worker-1, held_ms=1001; row: turn 2 forward, exit 4, 2548.1 ms, on worker-0 afterwards, vx said called off: yes
+    virtax-worker[135580]: 2026-12-30T13:11:16.674445Z  WARN virtax.machine{otel.name="virtax.machine.move" virtax.machine.id=mch_7665f1f9a9e26afb7cec virtax.node.name=worker-1 virtax.raft.position=10482}: virtax_worker::work::switch: the move is called off: worker-1 did not read the disks up to where they were let go within the 1 s it may be held still id=mch_7665f1f9a9e26afb7cec to=worker-1 held_ms=1001
+   -1043.8 ms worker-1 [15864] INFO virtax_storage::engine::memory: a layer of memory was brought layer=mch_7665f1f9a9e26afb7cec.18f60a2754086ba8 bytes=145272832 took=1.418578879s pool_wait_ms=1409 module_write_ms=6 buffers_wait_ms=0 finish_ms=0 from="the pool"
+   -1031.3 ms worker-1 [17359] INFO virtax_worker::link: ordering the storage server order=Follow { volume: VolumeName("dsk_8393ec58fe6c755b47ac"), through: Some(258048), held: [(PoolVolumeName("pool-1"), 603979776)] }
+   -1031.2 ms worker-1 [15864] INFO virtax_storage::orders: ordered order=FollowTo { volume: VolumeName("dsk_8393ec58fe6c755b47ac"), through: 258048, held: [(PoolName("pool-1"), 603979776)] }
+   -1030.9 ms worker-1 [15864] INFO virtax_storage::orders: a disk let go for a switch is followed here up to where it was let go volume=dsk_8393ec58fe6c755b47ac through=258048 at=258048 waited_us=64 took_us=177 read_bytes=0
+   -1001.2 ms worker-0 [135580] INFO virtax_worker::work: the move's rounds end id=mch_7665f1f9a9e26afb7cec to=worker-1 rounds=1 left_bytes=376832 why="converged" disks_ready=true
+   -1001.2 ms worker-0 [135580] INFO virtax_worker::work::switch: moving the machine: it is held still for the switch, with no point id=mch_7665f1f9a9e26afb7cec to=worker-1
+    -999.9 ms worker-0 [135580] INFO virtax_worker::work::redirect: the machine's packets go to the worker it moves to from now on, as it is held still id=mch_7665f1f9a9e26afb7cec to=worker-1 redirect_us=827 told_us=665 taken_us=39 flows=0 carried_ahead=true nets=1
+    -998.8 ms worker-0 [135580] INFO virtax_worker::link: ordering the storage server order=Release(VolumeName("dsk_8393ec58fe6c755b47ac"))
+    -998.6 ms worker-0 [867] INFO virtax_storage::orders: ordered order=Release(VolumeName("dsk_8393ec58fe6c755b47ac"))
+    -998.4 ms worker-0 [867] INFO virtax_storage::engine::engine::follow: a volume's live layer is let go for a switch, still live and all of it in the pool volume=dsk_8393ec58fe6c755b47ac live=dsk_8393ec58fe6c755b47ac.18f60a289bda99be end=258048 seq=15 unpushed=0 newest=None took=162.536µs
+    -998.1 ms worker-0 [135580] INFO virtax_worker::link: told released volume="dsk_8393ec58fe6c755b47ac" live="dsk_8393ec58fe6c755b47ac.18f60a289bda99be" end=258048 sequence=15
+    -991.6 ms worker-1 [17359] INFO virtax_worker::work::redirect: a coming machine is held still where it runs: its packets come here and wait on its taps id=mch_7665f1f9a9e26afb7cec from=worker-0 nets=1 took_us=39
+    -989.6 ms worker-1 [17359] INFO virtax_worker::work: a part of the last of a moving machine is laid id=mch_7665f1f9a9e26afb7cec part=4 parts=8 bytes=0 laid_us=0 took_us=54
+    -989.5 ms worker-1 [17359] INFO virtax_worker::work: a part of the last of a moving machine is laid id=mch_7665f1f9a9e26afb7cec part=5 parts=8 bytes=0 laid_us=0 took_us=133
+    -989.4 ms worker-1 [17359] INFO virtax_worker::work: a part of the last of a moving machine is laid id=mch_7665f1f9a9e26afb7cec part=6 parts=8 bytes=0 laid_us=0 took_us=101
+    -989.1 ms worker-1 [17359] INFO virtax_worker::work: a part of the last of a moving machine is laid id=mch_7665f1f9a9e26afb7cec part=7 parts=8 bytes=0 laid_us=0 took_us=64
+    -985.6 ms worker-1 [17359] INFO virtax_worker::work: a part of the last of a moving machine is laid id=mch_7665f1f9a9e26afb7cec part=2 parts=8 bytes=57344 laid_us=10 took_us=4016
+    -985.4 ms worker-1 [17359] INFO virtax_worker::work: a part of the last of a moving machine is laid id=mch_7665f1f9a9e26afb7cec part=1 parts=8 bytes=143360 laid_us=31 took_us=4069
+    -962.8 ms worker-1 [17359] INFO virtax_worker::work: a part of the last of a moving machine is laid id=mch_7665f1f9a9e26afb7cec part=3 parts=8 bytes=28672 laid_us=7 took_us=26789
+    -961.6 ms worker-1 [17359] INFO virtax_worker::work: the last of a moving machine is here: it is ready to run id=mch_7665f1f9a9e26afb7cec bytes=147456 laid_us=24 regions_us=0 written_us=26484 ready_us=26485
+      +0.0 ms worker-0 [135580] WARN virtax_worker::work::switch: the move is called off: worker-1 did not read the disks up to where they were let go within the 1 s it may be held still id=mch_7665f1f9a9e26afb7cec to=worker-1 held_ms=1001
+      +1.0 ms worker-0 [867] INFO virtax_storage::engine::engine::follow: a released volume is taken back and goes on here volume=dsk_8393ec58fe6c755b47ac live=dsk_8393ec58fe6c755b47ac.18f60a289bda99be
+     +14.9 ms worker-1 [17359] INFO virtax_worker::link: ordering the storage server order=Unfollow(VolumeName("dsk_8393ec58fe6c755b47ac"))
+     +15.5 ms worker-1 [15864] INFO virtax_storage::orders: ordered order=Unfollow(VolumeName("dsk_8393ec58fe6c755b47ac"))
+     +16.0 ms worker-1 [15864] INFO virtax_storage::engine::engine::follow: a volume is no longer followed here volume=dsk_8393ec58fe6c755b47ac
+     +17.1 ms worker-1 [17359] INFO virtax_worker::work: a machine expected here is no longer moving here in this worker's view: it is forgotten id=mch_7665f1f9a9e26afb7cec from=worker-0 attempt="mch_7665f1f9a9e26afb7cec.18f60a2969186c47"
+
+=== 13:11:57.949273 on worker-0 (n1): machine mch_5dea17f3278e19ce0d45 to worker-1, held_ms=1000; row: turn 4 forward, exit 4, 2504.9 ms, on worker-0 afterwards, vx said called off: yes
+    virtax-worker[135580]: 2026-12-30T13:11:57.949210Z  WARN virtax.machine{otel.name="virtax.machine.move" virtax.machine.id=mch_5dea17f3278e19ce0d45 virtax.node.name=worker-1 virtax.raft.position=10590}: virtax_worker::work::switch: the move is called off: worker-1 did not read the disks up to where they were let go within the 1 s it may be held still id=mch_5dea17f3278e19ce0d45 to=worker-1 held_ms=1000
+   -1060.5 ms worker-1 [15864] INFO virtax_storage::engine::memory: a layer of memory was brought layer=mch_5dea17f3278e19ce0d45.18f60a30f82ca86b bytes=145358848 took=1.361154238s pool_wait_ms=1353 module_write_ms=5 buffers_wait_ms=0 finish_ms=0 from="the pool"
+   -1027.4 ms worker-1 [17359] INFO virtax_worker::link: ordering the storage server order=Follow { volume: VolumeName("dsk_45e885044f9b6593d9d4"), through: Some(524288), held: [(PoolVolumeName("pool-1"), 536870912)] }
+   -1027.2 ms worker-1 [15864] INFO virtax_storage::orders: ordered order=FollowTo { volume: VolumeName("dsk_45e885044f9b6593d9d4"), through: 524288, held: [(PoolName("pool-1"), 536870912)] }
+   -1026.8 ms worker-1 [15864] INFO virtax_storage::orders: a disk let go for a switch is followed here up to where it was let go volume=dsk_45e885044f9b6593d9d4 through=524288 at=524288 waited_us=72 took_us=364 read_bytes=0
+   -1001.0 ms worker-0 [135580] INFO virtax_worker::work: the move's rounds end id=mch_5dea17f3278e19ce0d45 to=worker-1 rounds=1 left_bytes=299008 why="converged" disks_ready=true
+   -1000.9 ms worker-0 [135580] INFO virtax_worker::work::switch: moving the machine: it is held still for the switch, with no point id=mch_5dea17f3278e19ce0d45 to=worker-1
+    -999.3 ms worker-0 [135580] INFO virtax_worker::work::redirect: the machine's packets go to the worker it moves to from now on, as it is held still id=mch_5dea17f3278e19ce0d45 to=worker-1 redirect_us=1218 told_us=1020 taken_us=76 flows=0 carried_ahead=true nets=1
+    -998.0 ms worker-0 [135580] INFO virtax_worker::link: ordering the storage server order=Release(VolumeName("dsk_45e885044f9b6593d9d4"))
+    -997.6 ms worker-0 [867] INFO virtax_storage::orders: ordered order=Release(VolumeName("dsk_45e885044f9b6593d9d4"))
+    -997.4 ms worker-0 [867] INFO virtax_storage::engine::engine::follow: a volume's live layer is let go for a switch, still live and all of it in the pool volume=dsk_45e885044f9b6593d9d4 live=dsk_45e885044f9b6593d9d4.18f60a323e7dea07 end=524288 seq=80 unpushed=0 newest=None took=284.776µs
+    -997.3 ms worker-0 [135580] INFO virtax_worker::link: told released volume="dsk_45e885044f9b6593d9d4" live="dsk_45e885044f9b6593d9d4.18f60a323e7dea07" end=524288 sequence=80
+    -991.0 ms worker-1 [17359] INFO virtax_worker::work::redirect: a coming machine is held still where it runs: its packets come here and wait on its taps id=mch_5dea17f3278e19ce0d45 from=worker-0 nets=1 took_us=76
+    -988.6 ms worker-1 [17359] INFO virtax_worker::work: a part of the last of a moving machine is laid id=mch_5dea17f3278e19ce0d45 part=7 parts=8 bytes=0 laid_us=1 took_us=118
+    -988.4 ms worker-1 [17359] INFO virtax_worker::work: a part of the last of a moving machine is laid id=mch_5dea17f3278e19ce0d45 part=5 parts=8 bytes=0 laid_us=0 took_us=131
+    -988.3 ms worker-1 [17359] INFO virtax_worker::work: a part of the last of a moving machine is laid id=mch_5dea17f3278e19ce0d45 part=6 parts=8 bytes=0 laid_us=0 took_us=75
+    -987.5 ms worker-1 [17359] INFO virtax_worker::work: a part of the last of a moving machine is laid id=mch_5dea17f3278e19ce0d45 part=1 parts=8 bytes=24576 laid_us=6 took_us=1207
+    -986.7 ms worker-1 [17359] INFO virtax_worker::work: a part of the last of a moving machine is laid id=mch_5dea17f3278e19ce0d45 part=4 parts=8 bytes=86016 laid_us=16 took_us=1903
+    -984.9 ms worker-1 [17359] INFO virtax_worker::work: a part of the last of a moving machine is laid id=mch_5dea17f3278e19ce0d45 part=2 parts=8 bytes=135168 laid_us=48 took_us=2832
+    -984.8 ms worker-1 [17359] INFO virtax_worker::work: a part of the last of a moving machine is laid id=mch_5dea17f3278e19ce0d45 part=3 parts=8 bytes=16384 laid_us=3 took_us=686
+    -935.4 ms worker-1 [17359] INFO virtax_worker::work: the last of a moving machine is here: it is ready to run id=mch_5dea17f3278e19ce0d45 bytes=36864 laid_us=13 regions_us=5 written_us=537 ready_us=545
+      +0.0 ms worker-0 [135580] WARN virtax_worker::work::switch: the move is called off: worker-1 did not read the disks up to where they were let go within the 1 s it may be held still id=mch_5dea17f3278e19ce0d45 to=worker-1 held_ms=1000
+      +0.6 ms worker-0 [867] INFO virtax_storage::engine::engine::follow: a released volume is taken back and goes on here volume=dsk_45e885044f9b6593d9d4 live=dsk_45e885044f9b6593d9d4.18f60a323e7dea07
+     +13.6 ms worker-1 [17359] INFO virtax_worker::link: ordering the storage server order=Unfollow(VolumeName("dsk_45e885044f9b6593d9d4"))
+     +14.2 ms worker-1 [15864] INFO virtax_storage::orders: ordered order=Unfollow(VolumeName("dsk_45e885044f9b6593d9d4"))
+     +14.6 ms worker-1 [15864] INFO virtax_storage::engine::engine::follow: a volume is no longer followed here volume=dsk_45e885044f9b6593d9d4
+     +15.8 ms worker-1 [17359] INFO virtax_worker::work: a machine expected here is no longer moving here in this worker's view: it is forgotten id=mch_5dea17f3278e19ce0d45 from=worker-0 attempt="mch_5dea17f3278e19ce0d45.18f60a3307996d94"

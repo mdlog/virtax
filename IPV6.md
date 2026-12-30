@@ -132,7 +132,16 @@ Each IPv4 stream lost about 3,000 lines, all it sent after the cut; no IPv6 stre
 | a live move (silence) | 44 (28 to 1026) | 46 (28 to 1026) |
 | a wake on the other worker | 3 (-7 to 12) | 4 (-6 to 14) |
 
-A machine answers over IPv6 when it answers over IPv4. That run ended in the script's FAIL, and not for IPv6: the cluster called off 2 of its 20 moves ("worker-1 did not read the disks up to where they were let go within the 1 s it may be held still"). The machine went on where it was, silent 1.03 s in both families alike. The disks' hand-over is the release's code, which this branch does not touch, and the 35 moves of the trials above and those of `ipv6-paths` saw none; a run of the same turns on the release alone has not been made yet.
+A machine answers over IPv6 when it answers over IPv4. That run ended in the script's FAIL, and not for IPv6: the cluster called off 2 of its 20 moves ("worker-1 did not read the disks up to where they were let go within the 1 s it may be held still"). The machine went on where it was, silent 1.03 s in both families alike. The disks' hand-over is the release's code, which this branch does not touch, and the 35 moves of the trials above (all from worker-1 to worker-0) and those of `ipv6-paths` saw none.
+
+**This is open, and it may be this build's.** A control ran the same turn up to its move (a fresh machine, a point and a fork made and removed, a live move to worker-1 and back, IPv4 traffic only) on the release as shipped and then on this build, on the same two workers:
+
+| | moves to worker-1 called off | moves back to worker-0 called off |
+|---|---|---|
+| release `v0.1.27` as shipped | 0 of 20 | 0 of 20 |
+| this build, `direct` | 2 of 22 | 0 of 20 |
+
+With the run above, this build has called off 4 of 44 moves to worker-1, and the release none of 20. That is too few to tell the two apart (a build that calls off one move in eleven shows none in 20 about one time in seven), so it is ground neither for "the release does it too" nor for "it does not". What is known: every completed move of both runs handed the disks over in 2 to 24 ms, and in the two called off in the control the worker the machine moved to logged nothing for the whole second, so the hand-over does not get slower, it does not happen; all four were moves to the worker that is not on the control node's host; and the two runs differ in more than this branch's code (this build is our own build of the worker, the release's is the published program, and worker-1's storage server was this build's while worker-0's was the release's). Where the receiving worker waits is being looked for with a build that logs it, and this section will say what is found. Until then, treat a called-off move as something this build may do more often than the release: the machine goes on where it was, after a second of silence, and the move can be asked again.
 
 **Throughput** between two machines on the two workers, one iperf3 TCP stream for 10 s, Mbit/s at the receiver, three runs: IPv4 1,472 / 1,688 / 1,663 one way and 1,046 / 1,038 / 1,097 the other; IPv6 1,747 / 1,475 / 1,624 and 1,053 / 1,096 / 1,080. Level within what the runs differ by among themselves, in a lab of nested virtual machines that retransmits thousands of segments a run in both families.
 
@@ -162,6 +171,7 @@ What a frame pays for the programs, as the kernel times one run (`BPF_PROG_TEST_
 - **Networks connected to a routed network of your own** have IPv4 alone: IPv6 frames from their nets are dropped at the tap.
 - **A guest that makes its address another way** (temporary or stable-privacy addresses, as some distributions set for images that boot their own init) sends from an address that is not its own in the plan, and is dropped. Machines under virtax's init always follow the plan.
 - **The machines' MTU** is the constant IPv4 uses (1450).
+- **Not explained yet**: live moves this build called off, 4 of 44 towards one worker, against none of 20 on the release (Measurements, the last paragraphs). The machine keeps running where it was.
 - **Not restored**: the settings `direct` makes on the card (`proxy_ndp`, `forwarding`, `accept_ra`) stay when the mode is turned off.
 - **Not verified**: arm64; guest kernels before 6.8 for the fork's last second (by reading the source only); `virtax-install` writing the keys to a real cluster (its tests cover the keys and the host settings; the labs were run by replacing the worker and the guest library on `v0.1.27` clusters).
 - **A lab artifact, not the datapath's**: QEMU's user-mode network ignores the maximum segment size a machine offers over IPv6, so a large download from the real internet stalls in these labs. Through a real Linux router 20 MB arrive in 1 s with the right checksum.

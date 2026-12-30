@@ -9,6 +9,8 @@ What the three scripts beside this directory (`ipv6-paths`, `ipv6-move-off`, `ip
 | `move-off.table.txt` | `ipv6-move-off --table` of the two files above |
 | `first.rows.tsv`, `first.table.txt` | `ipv6-first`, 20 turns of create, fork, move and wake, and its table. The run ended FAIL: the cluster called off 2 of its 20 moves |
 | `first.called-off.worker-0.journal.txt` | the two lines the source worker logged for those moves |
+| `called-off-control.release.tsv`, `called-off-control.this-build.tsv` | the control for those called-off moves: the same turn up to its move, 20 turns on the release as shipped (0 of 40 moves called off) and 22 on this build (2 of 42, both to worker-1), one row for each move |
+| `called-off-control.this-build.called-off.txt` | what both workers logged around the two moves called off in the control |
 | `paths.direct.out`, `paths.nat.out` | `ipv6-paths` in each mode |
 | `paths.direct.before-the-review-fixes.out` | the same script one commit range earlier (4fac5fbd7): the four claims that fail there are what the review found |
 | `advertisement-after-move.tsv` | a machine's counters of router advertisements and neighbour solicitations before and after each of two moves |
