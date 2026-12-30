@@ -904,6 +904,48 @@ fn a_worker_given_a_prefix_sets_the_host_up_to_carry_ipv6_to_its_machines_and_ou
 
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_largest_packet_said_to_the_machines_and_routed_to_them_is_the_one_the_worker_is_set_to() {
+    isolated("ipv6-largest", |settings| {
+        let settings = Settings {
+            mtu: 1500,
+            ..with_ipv6(&settings, Ipv6Outside::Nat, None)
+        };
+        let mut network = Network::open(settings).expect("the network opens");
+        assert_eq!(
+            config6(&mut network).advertisement,
+            v6::router_advertisement(&PREFIX, GATEWAY.octets(), 1500)
+        );
+        let device = system::index(DEVICE).expect("the device");
+        assert_eq!(
+            network.netlink.routes6(device).expect("routes"),
+            [Route6 {
+                mtu: Some(1500),
+                ..to_the_machines()
+            }]
+        );
+        let tap = tap("vx-six-l");
+        network
+            .tap(&tap, Scope::Cluster, Ipv4Addr::new(10, 0, 0, 2))
+            .expect("the tap");
+        network
+            .ebpf
+            .map_mut(names::ASKED6)
+            .and_then(|map| aya::maps::HashMap::<_, Address, u64>::try_from(map).ok())
+            .expect("the map of those that asked")
+            .insert(&[10, 0, 0, 2], &1, 0)
+            .expect("asked");
+        let due = network.advertisements_due().expect("due");
+        assert_eq!(due.len(), 1);
+        let frame = due[0].1;
+        assert_eq!(
+            frame[frame.len() - v6::ROUTER_ADVERTISEMENT..],
+            v6::router_advertisement(&PREFIX, GATEWAY.octets(), 1500)
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn a_prefix_taken_away_leaves_nothing_of_ipv6_on_the_host() {
     isolated("ipv6-left", |settings| {
         let pins = settings.pins.clone();
@@ -1139,9 +1181,10 @@ fn a_machine_on_the_cards_link_is_routed_answered_for_and_said_to_be_here_until_
             .expect("a card and its link");
         let card = system::index("vx-six-d").expect("the card");
         let link = system::index("vx-six-dp").expect("the link's other end");
-        // The card sends from its address on the link at once, and goes on
-        // hearing its router while it forwards.
-        for (name, value) in [("accept_dad", "0"), ("accept_ra", "2")] {
+        // The card sends from its address on the link at once, and takes
+        // its router's advertisements as a card does that was never set up
+        // to forward.
+        for (name, value) in [("accept_dad", "0"), ("accept_ra", "1")] {
             std::fs::write(format!("/proc/sys/net/ipv6/conf/vx-six-d/{name}"), value)
                 .expect("the card's setting");
         }
@@ -1151,8 +1194,17 @@ fn a_machine_on_the_cards_link_is_routed_answered_for_and_said_to_be_here_until_
         let settings = with_ipv6(&settings, Ipv6Outside::Direct, Some("vx-six-d"));
         let mut network = Network::open(settings.clone()).expect("the network opens");
         let device = system::index(DEVICE).expect("the device");
+        // The card answers for the machines, which it does only while it
+        // forwards, and goes on hearing its router as it did.
+        assert_eq!(setting6("vx-six-d", "accept_ra"), "2");
         assert_eq!(setting6("vx-six-d", "forwarding"), "1");
         assert_eq!(setting6("vx-six-d", "proxy_ndp"), "1");
+        assert_eq!(setting6("all", "proxy_ndp"), "1");
+        assert_eq!(
+            setting6("all", "forwarding"),
+            "0",
+            "the host's own, which the worker leaves"
+        );
         assert_eq!(
             std::fs::read_to_string("/proc/sys/net/ipv6/neigh/vx-six-d/proxy_delay")
                 .expect("the card's wait before it answers for another")
@@ -1295,8 +1347,6 @@ fn a_worker_that_translates_answers_for_no_machine_an_earlier_run_answered_for()
             .make_pair("vx-six-e", "vx-six-ep")
             .expect("a card and its link");
         let card = system::index("vx-six-e").expect("the card");
-        std::fs::write("/proc/sys/net/ipv6/conf/vx-six-e/accept_ra", "2")
-            .expect("the card's setting");
         netlink.set(card, Change::Up).expect("the card up");
         let direct = with_ipv6(&settings, Ipv6Outside::Direct, Some("vx-six-e"));
         let mut network = Network::open(direct).expect("the network opens");

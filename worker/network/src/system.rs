@@ -113,10 +113,18 @@ pub(crate) fn routers_lost_to_forwarding(
 /// device that forwards alone. A write of either `forwarding` has the
 /// kernel let go the router it heard of by itself, and a card that forwards
 /// hears no more of it, unless `accept_ra` is 2 there: on such a host
-/// neither is written. A card that answers is also had to answer for the
-/// addresses the worker names to it (`proxy_ndp`), and at once
-/// (`proxy_delay` 0): both are the worker's to set on the card it was given
-/// for this.
+/// neither is written.
+///
+/// A card that answers is the worker's to set for it. Its `accept_ra` is
+/// made 2 where it is 1, before it is had to forward: it hears its router
+/// as it did. It is had to answer for the addresses the worker names to it
+/// (`proxy_ndp`), and at once (`proxy_delay` 0). A neighbour that knows a
+/// machine's address asks the address itself whether it is still there,
+/// and that question the kernel takes as a packet to pass on to the
+/// machine: it answers in the machine's place only where the host's
+/// `proxy_ndp` for all devices says so, which is set as well. Without it
+/// such a neighbour gives the machine up every few seconds and asks the
+/// whole link again, and a flow stalls as long.
 pub(crate) fn pass_ipv6_on(device: &str, card: Option<&str>, answers: bool) {
     for name in ["all", device].into_iter().chain(card) {
         if setting6(name, "disable_ipv6").as_deref() != Some("0") {
@@ -135,6 +143,15 @@ pub(crate) fn pass_ipv6_on(device: &str, card: Option<&str>, answers: bool) {
             );
         }
     }
+    if let Some(card) = card.filter(|_| answers)
+        && setting6(card, "accept_ra").as_deref() == Some("1")
+        && std::fs::write(format!("/proc/sys/net/ipv6/conf/{card}/accept_ra"), "2").is_ok()
+    {
+        tracing::info!(
+            card,
+            "the card goes on taking its router's advertisements while it forwards (net.ipv6.conf.CARD.accept_ra is 2 now, and was 1)"
+        );
+    }
     let routes = std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
     let lost = routers_lost_to_forwarding(&routes, |device| setting6(device, "accept_ra"));
     for name in std::iter::once(device).chain(card.filter(|_| answers)) {
@@ -152,7 +169,7 @@ pub(crate) fn pass_ipv6_on(device: &str, card: Option<&str>, answers: bool) {
         if Some(name) == card && setting6(name, "accept_ra").as_deref() == Some("1") {
             tracing::warn!(
                 card = name,
-                "the card takes a router's advertisements only while it does not forward (its accept_ra is 1): forwarding stays off for it, and it answers no neighbour for the machines. Set net.ipv6.conf.CARD.accept_ra to 2, or to 0 where nothing of the card's comes of advertisements, and start the worker again; the worker does not change it"
+                "the card takes a router's advertisements only while it does not forward (its accept_ra is 1, and cannot be made 2): forwarding stays off for it, and it answers no neighbour for the machines"
             );
             continue;
         }
@@ -168,6 +185,11 @@ pub(crate) fn pass_ipv6_on(device: &str, card: Option<&str>, answers: bool) {
             tracing::warn!(
                 card,
                 "the card cannot be had to answer its link's neighbours for the machines (net.ipv6.conf.CARD.proxy_ndp): nothing on the card's link reaches a machine over IPv6"
+            );
+        }
+        if !set6("all", "proxy_ndp") {
+            tracing::warn!(
+                "the host cannot be had to answer a neighbour that asks a machine's address itself whether it is still there (net.ipv6.conf.all.proxy_ndp): such a neighbour gives the machine up every few seconds and asks the whole link again, and a flow stalls as long"
             );
         }
         // The kernel waits up to this long before it answers for another,
