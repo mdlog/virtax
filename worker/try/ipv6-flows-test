@@ -1,0 +1,135 @@
+#!/bin/bash
+# The judges of worker/try/ipv6-flows.py, and its echo server, tested here on this host with logs made up for
+# each case, so that nothing reaches a cluster: what ipv6-paths, ipv6-move-off and ipv6-first say rests on them.
+#   expect   the addresses a net must have under a prefix, from its IPv4 address
+#   serve    the echo server on this host's loopback, over IPv4 and IPv6: a line, who it saw, noise read back;
+#            and that it takes the words an image adds after a machine's command for no ports
+#   stream   a connection that carries lines to the end of the watch, one that falls silent at the cut with no
+#            error, one that ends with an error, and one that never carried a line
+#   moved    the longest silence that began in a window, and the first answer after it
+#   table    ipv6-move-off's rows: who survived, medians
+#   firsts   ipv6-first's rows: medians, and a row left out because a worker was restarted meanwhile
+#
+# usage: ipv6-flows-test        prints one line per case, then PASS or FAIL
+# IPV6_FLOWS_TEST_PORT (27031): the loopback port the echo server takes here.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+flows() { python3 -I "$here/ipv6-flows.py" "$@"; }
+stand=$(mktemp -d /tmp/ipv6-flows-test.XXXXXX)
+port=${IPV6_FLOWS_TEST_PORT:-27031}
+trap '[ -n "${server:-}" ] && kill "$server" 2>/dev/null; rm -rf "${stand:?}"' EXIT
+failures=0
+
+check() {
+    if eval "$2"; then
+        printf 'ok    %s\n' "$1"
+    else
+        printf 'FAIL  %s\n' "$1"
+        failures=$((failures + 1))
+    fi
+}
+is() { [ "$(jq -r "$2" <<<"$1" 2>/dev/null)" = "$3" ]; }
+
+# expect
+got=$(flows expect fd00:77::/64 10.64.0.2 10.64.0.1)
+check "expect: 10.64.0.2 under fd00:77::/64 is fd00:77::aff:fe40:2 behind fe80::aff:fe40:1" \
+    'is "$got" .address fd00:77::aff:fe40:2 && is "$got" .link fe80::aff:fe40:2 && is "$got" .hardware 02:00:0a:40:00:02 && is "$got" .gateway fd00:77::aff:fe40:1 && is "$got" .gateway_link fe80::aff:fe40:1'
+got=$(flows expect 2001:db8:1:2:0:aff:fe40:9 10.64.147.102 10.64.0.1)
+check "expect: the prefix of an address in it; 10.64.147.102 is 2001:db8:1:2:0:aff:fe40:9366" \
+    'is "$got" .address 2001:db8:1:2:0:aff:fe40:9366 && is "$got" .prefix 2001:db8:1:2::/64'
+
+# serve, over this host's loopback; the words after the ports are an image's, and no ports.
+python3 -I "$here/ipv6-flows.py" serve "$port" $((port + 1)) python3 -u >/dev/null 2>&1 &
+server=$!
+for _ in $(seq 1 50); do
+    is "$(flows once 127.0.0.1 "$port" - 1)" .ok true && break
+    sleep 0.1
+done
+check "serve: a line comes back over IPv4" 'is "$(flows once 127.0.0.1 "$port")" .ok true'
+check "serve: a line comes back from its second port" 'is "$(flows once 127.0.0.1 $((port + 1)))" .ok true'
+if python3 -I -c 'import socket; socket.create_connection(("::1", '"$port"'), 2)' 2>/dev/null; then
+    check "serve: a line comes back over IPv6" 'is "$(flows once ::1 "$port")" .ok true'
+    check "serve: it tells a caller the address it came from" 'is "$(flows who ::1 "$port")" .saw ::1'
+else
+    printf 'ok    serve: this host has no IPv6 loopback, IPv6 is not tried here\n'
+fi
+check "serve: over IPv4 it names the IPv4 address, not a mapped one" 'is "$(flows who 127.0.0.1 "$port")" .saw 127.0.0.1'
+got=$(flows bulk 127.0.0.1 "$port" 3000000)
+check "serve: 3000000 bytes of noise come back the same" 'is "$got" .ok true && is "$got" .bytes 3000000'
+check "once: a port nothing listens on is refused, and said so" 'is "$(flows once 127.0.0.1 $((port + 2)) - 1)" .why refused'
+
+# stream: a line every 20 ms from 100 s on; the move asked at 110 and back at 111, the cut at 113, the watch over at 173.
+log() { # FILE LAST-ECHO-TIME [GAP-FROM GAP-TO]: echoes every 20 ms up to LAST, none in the gap
+    awk -v last="$2" -v from="${3:-0}" -v to="${4:-0}" 'BEGIN {
+        print "C 100.000 connected (\"fd00:77::aff:fe40:2\", 40000) -> (\"fd00:99::1\", 17000)"
+        for (n = 1; 100 + n * 0.02 <= last; n++) {
+            t = 100 + n * 0.02
+            if (t > from && t < to) continue
+            printf "E %.3f %d\n", t, n
+        }
+        printf "T %.3f sent=%d echoed=%d state=1 unacked=0 retransmits=%d backoff=%d rto_ms=204 total_retrans=3\n", 172.9, 3645, n - 1, last < 170 ? 8 : 0, last < 170 ? 8 : 0
+    }' >"$1"
+}
+log "$stand/survives" 172.99 110.5 110.68
+got=$(flows stream "$stand/survives" 110 111 113 173)
+check "stream: lines to the end of the watch: SURVIVED, the silence at the move 180 ms, 8 lines lost in it" \
+    'is "$got" .verdict SURVIVED && is "$got" .silence_move_ms 180 && is "$got" .lost 8 && is "$got" .died_s null'
+log "$stand/stalls" 113.04
+got=$(flows stream "$stand/stalls" 110 111 113 173)
+check "stream: silent from the cut on with no error: DIED 0.04 s from the cut, the rest of what it sent lost" \
+    'is "$got" .verdict DIED && is "$got" .died_s 0.04 && is "$got" .ended "no error before the watch ended" && [ "$(jq -r .lost <<<"$got")" -gt 2900 ] && [ "$(jq -r .silence_cut_ms <<<"$got")" -gt 59000 ]'
+log "$stand/errors" 113.04
+echo "X 128.500 TimeoutError: [Errno 110] Operation timed out" >>"$stand/errors"
+got=$(flows stream "$stand/errors" 110 111 113 173)
+check "stream: one that ends with an error: DIED, and how it ended, counted from the cut" \
+    'is "$got" .verdict DIED && [[ "$(jq -r .ended <<<"$got")" == "+15.5 s from the cut: TimeoutError"* ]]'
+printf 'F 100.000 ConnectionRefusedError: refused\nF 101.000 ConnectionRefusedError: refused\n' >"$stand/never"
+check "stream: one that never carried a line: NEVER" 'is "$(flows stream "$stand/never" 110 111 113 173)" .verdict NEVER'
+
+# moved: answers every 20 ms (in nanoseconds), IPv4 silent from 5.00 to 5.30 s, IPv6 from 5.00 s to the end.
+awk 'BEGIN {
+    print "start 1000000000"
+    for (t = 1000; t <= 8000; t += 20) {
+        if (t <= 5000 || t >= 5300) printf "v4 %d000000 0 %d\n", t, t / 20
+        if (t <= 5000) printf "v6 %d000000 0 %d\n", t, t / 20
+    }
+    print "end 8000000000 350 350"
+}' >"$stand/pings"
+got=$(flows moved "$stand/pings" 4900000000 6000000000)
+check "moved: the silence that began in the window, and the first answer after it" \
+    'is "$got" .v4.silence_ns 300000000 && is "$got" .v4.first_after_ns 5300000000'
+check "moved: no answer after the silence: it lasts to the end of the asking" \
+    'is "$got" .v6.silence_ns 3000000000 && is "$got" .v6.first_after_ns null'
+
+# table: two trials with the worker cut off, one control.
+row() { printf '%s\t' "$@" | sed 's/\t$/\n/'; }
+{
+    row "#when" label way cut move_ms off_after_s watch_s machine v4 v4_echoed v4_lost v4_silence_move_ms v4_silence_cut_ms v4_died_s v4_new_ms v4_tcp v6 v6_echoed v6_lost v6_silence_move_ms v6_silence_cut_ms v6_died_s v6_new_ms v6_tcp v6_outside_saw notes
+    row 2026-12-30T10:00:00Z t-1 "worker-1>worker-0" off 1183 2 60 ok DIED 478 2972 176 59998 0.01 9 tcp SURVIVED 3493 0 169 433 - 4 tcp own /tmp/a
+    row 2026-12-30T10:05:00Z t-2 "worker-1>worker-0" off 1100 2 60 ok DIED 480 2970 120 59990 0.03 8 tcp SURVIVED 3490 0 101 31 - 4 tcp own /tmp/b
+    row 2026-12-30T10:10:00Z t-3 "worker-1>worker-0" control 1366 2 60 ok SURVIVED 1964 0 130 22 - 9 tcp SURVIVED 1966 0 117 22 - 3 tcp own /tmp/c
+} >"$stand/results.tsv"
+got=$(flows table "$stand/results.tsv")
+check "table: with the worker cut off IPv4 survived 0 of 2 and IPv6 2 of 2, the median silence at the move 135 ms" \
+    'grep -q "^off *IPv4, 2 trials: survived 0, died 2" <<<"$got" && grep -q "^off *IPv6, 2 trials: survived 2, died 0; silence at the move: median 135 ms, worst 169 ms" <<<"$got"'
+check "table: the control is counted apart" 'grep -q "^control *IPv4, 1 trials: survived 1, died 0" <<<"$got"'
+
+# firsts: three fresh machines, one of them while a worker was restarted, and one that never answered over IPv6.
+{
+    row "#label" case turn asked_ns returned_ms v4_ms v6_ms silence4_ms silence6_ms offset_us bracket_us on said workers_before workers_after
+    row s fresh 1 1 2300.0 1650.0 1660.0 - - 0 30000 worker-0 addr "10,20" "10,20"
+    row s fresh 2 1 2200.0 1600.0 - - - 0 30000 worker-0 addr "10,20" "10,20"
+    row s fresh 3 1 2500.0 1700.0 1900.0 - - 0 30000 worker-0 addr "10,20" "10,21"
+    row s fresh 4 1 2100.0 1640.0 1650.0 - - 0 30000 worker-0 addr "10,21" "10,21"
+} >"$stand/rows.tsv"
+got=$(flows firsts "$stand/rows.tsv")
+check "firsts: the median of the first IPv6 answers from the action's return, one that never came counted apart" \
+    'grep -q "^s *fresh *first IPv6 answer, from the action.s return *2 *-545 *-640 *-450 *1$" <<<"$got"'
+check "firsts: a row over a worker's restart is left out and said" 'grep -q "left out: a worker was restarted meanwhile *0 .* 1$" <<<"$got"'
+
+if [ "$failures" -gt 0 ]; then
+    echo "FAIL ($failures)"
+    exit 1
+fi
+echo "PASS"
