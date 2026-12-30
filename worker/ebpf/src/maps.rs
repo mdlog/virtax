@@ -424,10 +424,6 @@ pub fn in_a_wide_range_here(address: Address) -> bool {
 
 /// Whether `address` is under a prefix no machine reaches over IPv6 by way
 /// of the outside.
-#[expect(
-    dead_code,
-    reason = "the worker fills the map first: at_the_machine_v6 asks from the next change on"
-)]
 pub fn never6(address: &Address6) -> bool {
     NEVER6.get(&Key::new(128, *address)).is_some()
 }

@@ -7,6 +7,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::process::Command;
 
+use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{Array, HashMap, MapData};
 use aya::programs::SchedClassifier;
 use aya::{Ebpf, EbpfLoader, Pod};
@@ -315,6 +316,25 @@ impl Kernel {
         self.hash::<Address, Egress>(names::EGRESS)
             .insert(&address, &egress, 0)
             .expect("egress");
+    }
+
+    /// Names `prefix` (`2001:db8:b::/48`) as one no machine reaches by way
+    /// of the outside, as the worker does.
+    fn never(&mut self, prefix: &str) {
+        let (address, length) = prefix.split_once('/').expect("a prefix and its length");
+        self.never_under(&self::address(address), length.parse().expect("a length"));
+    }
+
+    fn never_under(&mut self, address: &Address6, length: u8) {
+        let map = self
+            .ebpf
+            .map_mut(names::NEVER6)
+            .expect("the map is in the object");
+        let mut prefixes: LpmTrie<&mut MapData, Address6, u8> =
+            LpmTrie::try_from(map).expect("the map is a trie");
+        prefixes
+            .insert(&Key::new(u32::from(length), *address), &1, 0)
+            .expect("a prefix never reached");
     }
 
     /// The net at `address` as it is before the worker wrote what it lets
@@ -1988,6 +2008,169 @@ fn a_rule_for_ipv4_addresses_is_not_walked_around_through_a_translator() {
 
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_the_worker_says_no_machine_reaches_does_not_go_into_the_host() {
+    let mut kernel = Kernel::new();
+    // Nodes the host reaches through the outside card's router: one in
+    // another subnet, and one of the card's own subnet where the card was
+    // given no more than its address and the router is the way to the rest.
+    host("ip -6 route add 2001:db8:c:0:8000::/65 via 2001:db8:c::fe dev card0");
+    let nodes = [address("2001:db8:b::10"), address("2001:db8:c:0:8000::99")];
+    let sent_to = |node: Address6| {
+        [
+            echo_from_the_sender(node),
+            tcp_from_the_sender(node, 22),
+            from_the_sender(global(SENDER), node, v6::UDP, &udp(40000, 4789, b"")),
+        ]
+    };
+    // While the worker names nothing the route alone decides, and it leaves
+    // by the card through the router.
+    for node in nodes {
+        for sent in sent_to(node) {
+            into_the_host(&kernel.sent_by_the_machine(&sent), &sent);
+        }
+    }
+    // The nodes' subnet, and the link of the card's own address.
+    kernel.never("2001:db8:b::/48");
+    kernel.never("2001:db8:c::/64");
+    for node in nodes {
+        for sent in sent_to(node) {
+            let run = kernel.sent_by_the_machine(&sent);
+            dropped(&run, reason::NODE);
+            assert_eq!(run.packet, sent, "a frame dropped is not rewritten");
+        }
+    }
+    // The rest of the outside is reached as before.
+    for sent in sent_to(address(FAR)) {
+        into_the_host(&kernel.sent_by_the_machine(&sent), &sent);
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_prefix_never_reached_holds_what_is_under_it_and_nothing_beside_it() {
+    let mut kernel = Kernel::new();
+    let reached = |kernel: &mut Kernel, destination: &str| {
+        let sent = tcp_from_the_sender(address(destination), 443);
+        let run = kernel.sent_by_the_machine(&sent);
+        match run.trace.reason {
+            reason::NODE => false,
+            _ => {
+                into_the_host(&run, &sent);
+                true
+            }
+        }
+    };
+    // A prefix that ends within a byte.
+    kernel.never("2001:db8:5:8::/61");
+    for (destination, passes) in [
+        ("2001:db8:5:7:ffff:ffff:ffff:ffff", true),
+        ("2001:db8:5:8::", false),
+        ("2001:db8:5:b::1", false),
+        ("2001:db8:5:f:ffff:ffff:ffff:ffff", false),
+        ("2001:db8:5:10::", true),
+    ] {
+        assert_eq!(reached(&mut kernel, destination), passes, "{destination}");
+    }
+    // One address, and its neighbours on either side.
+    kernel.never("2001:db8:aaaa::5/128");
+    for (destination, passes) in [
+        ("2001:db8:aaaa::4", true),
+        ("2001:db8:aaaa::5", false),
+        ("2001:db8:aaaa::6", true),
+        ("2001:db8:aaaa:0:8000::5", true),
+    ] {
+        assert_eq!(reached(&mut kernel, destination), passes, "{destination}");
+    }
+    // A prefix within a prefix: the longest that holds an address is the
+    // one found for it, and each holds its own.
+    kernel.never("2001:db8:7000::/36");
+    kernel.never("2001:db8:7abc::/48");
+    kernel.never("2001:db8:7abc:1::1/128");
+    for (destination, passes) in [
+        ("2001:db8:6fff:ffff::1", true),
+        ("2001:db8:7000::1", false),
+        ("2001:db8:7abc::1", false),
+        ("2001:db8:7abc:1::1", false),
+        ("2001:db8:7abc:1::2", false),
+        ("2001:db8:7fff:ffff::1", false),
+        ("2001:db8:8000::1", true),
+    ] {
+        assert_eq!(reached(&mut kernel, destination), passes, "{destination}");
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn an_address_under_the_clusters_prefix_is_a_machines_whatever_the_worker_names() {
+    let mut kernel = Kernel::new();
+    // Where the machines' prefix is the outside card's own link, the worker
+    // names that link as it does every link of the card: the machines under
+    // it are still reached as machines are, and what is no machine's has
+    // no route, as before.
+    kernel.never("fd5a:172b:1::/64");
+    kernel.never_under(&global(NEIGHBOUR), 128);
+    kernel.never_under(&global(REMOTE), 128);
+    let sent = tcp_from_the_sender(global(NEIGHBOUR), 443);
+    let run = kernel.sent_by_the_machine(&sent);
+    redirected(&run, NEIGHBOURS_TAP);
+    delivered(&run, &sent, NEIGHBOUR, 1);
+    let sent = tcp_from_the_sender(global(REMOTE), 443);
+    wrapped_to(
+        &kernel.sent_by_the_machine(&sent),
+        OTHER_WORKER,
+        wrapped::NORMAL,
+    );
+    for destination in [global(NOBODY), address("fd5a:172b:1::1")] {
+        dropped(
+            &kernel.sent_by_the_machine(&tcp_from_the_sender(destination, 443)),
+            reason::NO_ROUTE,
+        );
+    }
+    dropped(
+        &kernel.sent_by_the_machine(&tcp_from_the_sender(global(FOREIGN), 443)),
+        reason::OTHER_NETWORK,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn where_a_cloud_answers_its_instances_no_machine_asks() {
+    let mut kernel = Kernel::new();
+    // AWS's metadata, names and time over IPv6. From a machine each would
+    // leave by the card as the worker's own asking.
+    let services = ["fd00:ec2::254", "fd00:ec2::253", "fd00:ec2::123"];
+    for service in services {
+        let sent = tcp_from_the_sender(address(service), 80);
+        into_the_host(&kernel.sent_by_the_machine(&sent), &sent);
+    }
+    // What every worker names before anything its operator does.
+    for (prefix, length) in v6::NEVER {
+        kernel.never_under(&prefix, length);
+    }
+    for service in services
+        .into_iter()
+        .chain(["fd00:ec2::", "fd00:ec2:ffff:ffff:ffff:ffff:ffff:ffff"])
+    {
+        let service = address(service);
+        for sent in [
+            echo_from_the_sender(service),
+            tcp_from_the_sender(service, 80),
+            from_the_sender(global(SENDER), service, v6::UDP, &udp(40000, 53, b"names")),
+            from_the_sender(global(SENDER), service, v6::UDP, &udp(40000, 123, b"time")),
+        ] {
+            dropped(&kernel.sent_by_the_machine(&sent), reason::NODE);
+        }
+    }
+    // No other unique local address is refused for being one: a cluster on
+    // a site's own link reaches its site.
+    for beside in ["fd00:ec1:ffff::254", "fd00:ec3::254", "fd12:3456:789a::1"] {
+        let sent = tcp_from_the_sender(address(beside), 80);
+        into_the_host(&kernel.sent_by_the_machine(&sent), &sent);
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn a_net_let_out_nothing_sends_nothing_to_the_outside() {
     let mut kernel = Kernel::new();
     let far = address(FAR);
@@ -2742,6 +2925,15 @@ const ISOLATION: &[Shown] = &[
         ],
     ),
     (
+        "A machine reaches no node and nothing of the operator's own network over IPv6, whatever route leads there",
+        shown_by![
+            what_the_worker_says_no_machine_reaches_does_not_go_into_the_host,
+            a_prefix_never_reached_holds_what_is_under_it_and_nothing_beside_it,
+            an_address_under_the_clusters_prefix_is_a_machines_whatever_the_worker_names,
+            where_a_cloud_answers_its_instances_no_machine_asks,
+        ],
+    ),
+    (
         "A machine opens nothing to the worker at the gateway's address",
         shown_by![a_machine_sends_the_gateway_nothing_but_the_answer_to_an_echo],
     ),
@@ -2807,4 +2999,16 @@ fn every_isolation_property_names_the_tests_that_show_it() {
         let names: Vec<String> = tests.iter().map(|(name, _)| format!("`{name}`")).collect();
         println!("| {property} | {} |", names.join(", "));
     }
+    let mut tests: Vec<&str> = ISOLATION
+        .iter()
+        .flat_map(|(_, tests)| tests.iter().map(|(name, _)| *name))
+        .collect();
+    tests.sort_unstable();
+    tests.dedup();
+    println!();
+    println!(
+        "{} properties, shown by {} tests.",
+        ISOLATION.len(),
+        tests.len()
+    );
 }
