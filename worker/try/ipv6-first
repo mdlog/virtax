@@ -1,0 +1,342 @@
+#!/bin/bash
+# How soon a machine answers over IPv6 once it is made, forked, woken or moved, with IPv4 beside it, timed against
+# a running cluster whose workers were given an IPv6 prefix, as a caller (vx and the control API; ssh to the two
+# workers only to tell whether a worker was restarted while a turn was timed).
+#
+# first-ping, on WORKER_A, sends an echo request to an IPv4 and to an IPv6 address every 20 ms (ipv6-flows.py
+# first), from before an action is asked for until both have answered. The addresses are known before the machine
+# is: every timed machine is given an IPv4 address of the run's own, 10.64.BASE.x, and its IPv6 address follows
+# from it (IPV6_PREFIX + the modified EUI-64 of 02:00:<IPv4>). JUDGE_N (20) turns, in each, for the cases named in
+# JUDGE_CASES ("fresh fork move wake"):
+#   fresh  a machine is made on WORKER_A from a copy of the image disk          (vx machine create --wait)
+#   fork   a machine is made on WORKER_A from a point of the fresh one, captured once that one has its IPv6
+#          address and FIRST_SETTLE (2) seconds have passed                     (vx machine create --point --wait)
+#   move   the fresh machine is moved live to WORKER_B                          (vx machine move --wait)
+#   wake   the fresh machine is hibernated, then woken where the cluster likes  (vx machine wake --wait)
+# Per action one row: when it returned and when each family's first answer reached first-ping, in milliseconds
+# from when the action was asked. A machine that moves answers before and while it moves: its row has the first
+# answer after the longest silence that began while it moved, and that silence. At the end: per case, the first
+# IPv6 and IPv4 answer counted from the action's return (below zero: it answered before the action returned) and
+# from when it was asked, in milliseconds: median, least and most, and how many never answered (ipv6-flows.py
+# firsts; `ipv6-first --table FILE...` prints it for the rows of any runs).
+#
+# The times are first-ping's clock set against this host's: its clock is read through vx machine exec three times
+# before each action, the tightest read is kept, and half that read's length is how far each time may be off
+# (bracket_us in the row), beside the 20 ms between two requests. Run it where vx answers fast.
+#
+# Rows are appended to JUDGE_RESULTS, tab-separated, their names its first line:
+#   label case turn asked_ns returned_ms v4_ms v6_ms silence4_ms silence6_ms offset_us bracket_us on said
+#   workers_before workers_after
+# (- for an answer that never came within FIRST_WITHIN, 30 s; said: the machine's own IPv6 addresses afterwards;
+# workers_*: the two workers' processes, read over ssh when FIRST_UNIT's unit is there: a row whose two differ is
+# left out of the medians, a worker having been restarted meanwhile.)
+# FAIL: an action refused or not over in JUDGE_WAIT (300), or a machine that never answers over IPv6 or over IPv4
+# within FIRST_WITHIN. Nothing else is judged: this measures. Everything the run made is removed after each turn,
+# from its own list of ids, never by a name (JUDGE_KEEP=1 keeps the last turn's).
+#
+# usage: ipv6-first [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
+#        ipv6-first --table FILE...
+# needs: vx (or VX=...), jq, python3; ssh to both workers for workers_* only.
+# IPV6_PREFIX (the workers' --ipv6-prefix; taken from first-ping's own address unless given), JUDGE_N (20),
+# JUDGE_CASES, JUDGE_LABEL (first), JUDGE_RESULTS (a file in the run's notes), JUDGE_WAIT (300), FIRST_SETTLE
+# (2), FIRST_WITHIN (30), FIRST_BASE (the third number of the run's addresses: 100 + the minute, of 150),
+# FIRST_UNIT (virtax-worker-{}.service, {} the worker's name), JUDGE_SSH ("worker-0=ubuntu@10.0.0.1 ..."),
+# JUDGE_SSH_OPTIONS, JUDGE_IMAGE (docker.io/library/python:3.12-alpine), JUDGE_KEEP=1.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = --table ]; then
+    shift
+    [ $# -gt 0 ] || { echo "usage: ipv6-first --table FILE..." >&2; exit 2; }
+    exec python3 -I "$here/ipv6-flows.py" firsts "$@"
+fi
+a=${1:-worker-0}
+b=${2:-worker-1}
+vx=${VX:-vx}
+turns=${JUDGE_N:-20}
+cases=" ${JUDGE_CASES:-fresh fork move wake} "
+label=${JUDGE_LABEL:-first}
+wait_for=${JUDGE_WAIT:-300}
+settle=${FIRST_SETTLE:-2}
+within=${FIRST_WITHIN:-30}
+third=${FIRST_BASE:-$((100 + $(date +%s) / 60 % 150))}
+unit=${FIRST_UNIT:-virtax-worker-{\}.service}
+image=${JUDGE_IMAGE:-docker.io/library/python:3.12-alpine}
+flows=$(cat "$here/ipv6-flows.py")
+state=$(mktemp -d "${TMPDIR:-/tmp}/ipv6-first.XXXXXX")
+results=${JUDGE_RESULTS:-$state/rows.tsv}
+began=$(date -u +%Y-%m-%dT%H:%M:%S)
+touch "$state/made" "$state/failures"
+
+say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+json() { "$vx" --json "$@"; }
+now() { date +%s%N; }
+failed() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >>"$state/failures"; say "FAILURE: $*"; }
+on_of() { json machine get "$1" 2>/dev/null | jq -r '.on // "-"'; }
+field() { jq -r "$2" <<<"$1" 2>/dev/null; }
+ssh_to() {
+    local pair
+    for pair in ${JUDGE_SSH:-}; do
+        [ "${pair%%=*}" = "$1" ] && { echo "${pair#*=}"; return; }
+    done
+    echo "$1"
+}
+# vx machine exec with ARGS, asked again for up to 5 s while the cluster answers that it has no such machine, as
+# it may for a moment after a move. Its stdout is the last answer's; what it wrote on stderr goes to the run's notes.
+exec_in() {
+    local began answer status err
+    began=$(now)
+    err=$(mktemp "$state/exec.XXXXXX")
+    while :; do
+        answer=$("$vx" machine exec --no-terminal "$@" 2>"$err")
+        status=$?
+        if [ $status -ne 0 ] && grep -q "no such machine" "$err" && [ $(($(now) - began)) -lt 5000000000 ]; then
+            sleep 0.2
+            continue
+        fi
+        break
+    done
+    printf '%s' "$answer"
+    [ -n "$answer" ] && echo
+    cat "$err" >>"$state/exec.err"
+    rm -f "$err"
+    return $status
+}
+# The address under the prefix of the run's machine 10.64.$third.X.
+six() { field "$(python3 -I "$here/ipv6-flows.py" expect "$prefix" "10.64.$third.$1" 10.64.0.1)" .address; }
+# The two workers' processes, "PID,PID", or - where they cannot be read.
+workers() {
+    local worker pids=""
+    for worker in "$a" "$b"; do
+        # shellcheck disable=SC2086
+        pids+=,$(ssh ${JUDGE_SSH_OPTIONS:-} -n -o BatchMode=yes -o ConnectTimeout=3 "$(ssh_to "$worker")" \
+            "systemctl show ${unit//\{\}/$worker} -p ExecMainPID --value" 2>/dev/null | grep -x '[1-9][0-9]*' || echo "-")
+    done
+    echo "${pids#,}"
+}
+# Sets off (ns: first-ping's clock minus this host's) and bracket (ns: how long the read that gave it took).
+offset() {
+    local t0 t1 said
+    bracket=999999999999 off=0
+    for _ in 1 2 3; do
+        t0=$(now)
+        said=$(exec_in --timeout 10s "$pinger_id" -- python3 -S -c 'import time; print(time.time_ns())' | tail -n 1)
+        t1=$(now)
+        if [[ "$said" =~ ^[0-9]+$ ]] && [ $((t1 - t0)) -lt "$bracket" ]; then
+            bracket=$((t1 - t0))
+            off=$((said - (t0 + t1) / 2))
+        fi
+    done
+}
+# Starts the echo requests to the run's machine X in first-ping, HOW (first or all), and returns once they go.
+pinging() {
+    local stop=()
+    : >"$state/pings"
+    # Only the requests that go on through a move are ended by a file; the others end with both first answers.
+    if [ "$2" = all ]; then
+        stop=(/tmp/first.stop)
+        exec_in --timeout 10s "$pinger_id" -- rm -f /tmp/first.stop >/dev/null
+    fi
+    "$vx" machine exec --no-terminal "$pinger_id" -- python3 -c "$flows" first "10.64.$third.$1" "$(six "$1")" "$within" 20 "$2" ${stop[@]+"${stop[@]}"} \
+        >"$state/pings" 2>>"$state/exec.err" &
+    pings=$!
+    for _ in $(seq 1 500); do
+        grep -q '^start' "$state/pings" && break
+        sleep 0.01
+    done
+    sleep 0.1
+}
+ms() { awk -v t="$1" -v o="$off" -v a="$asked" 'BEGIN { if (t == "" || t == "null") print "-"; else printf "%.1f", (t - o - a) / 1e6 }'; }
+
+# The row of CASE in turn N for machine ID, asked at $asked and returned at $returned: waits for the echo requests
+# to end, appends the row and says it.
+row() {
+    local kind=$1 n=$2 id=$3 v4 v6 gap4=- gap6=- own said after got
+    if [ "$kind" = move ]; then
+        sleep 3
+        exec_in --timeout 10s "$pinger_id" -- touch /tmp/first.stop >/dev/null
+    fi
+    wait "$pings"
+    cp "$state/pings" "$state/pings.$kind.$n"
+    if [ "$kind" = move ]; then
+        got=$(python3 -I "$here/ipv6-flows.py" moved "$state/pings" "$((asked + off))" "$((returned + off + 1000000000))")
+        v4=$(ms "$(field "$got" .v4.first_after_ns)")
+        v6=$(ms "$(field "$got" .v6.first_after_ns)")
+        gap4=$(field "$got" '.v4.silence_ns / 1e6 | floor')
+        gap6=$(field "$got" '.v6.silence_ns / 1e6 | floor')
+    else
+        v4=$(ms "$(awk '$1 == "v4" { print $2; exit }' "$state/pings")")
+        v6=$(ms "$(awk '$1 == "v6" { print $2; exit }' "$state/pings")")
+    fi
+    own=$(exec_in --timeout 20s "$id" -- python3 -c "$flows" self eth0 | tail -n 1)
+    said=$(field "$own" '[.global[], (.tentative[] | . + "(tried)")] | join(",")')
+    after=$(workers)
+    [ -s "$results" ] || printf '#label\tcase\tturn\tasked_ns\treturned_ms\tv4_ms\tv6_ms\tsilence4_ms\tsilence6_ms\toffset_us\tbracket_us\ton\tsaid\tworkers_before\tworkers_after\n' >>"$results"
+    printf '%s\t%s\t%s\t%s\t%.1f\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s\n' "$label" "$kind" "$n" "$asked" \
+        "$(awk -v a="$asked" -v r="$returned" 'BEGIN { print (r - a) / 1e6 }')" "$v4" "$v6" "$gap4" "$gap6" \
+        $((off / 1000)) $((bracket / 1000)) "$(on_of "$id")" "${said:--}" "$before" "$after" >>"$results"
+    say "turn $n $kind: returned after $(awk -v a="$asked" -v r="$returned" 'BEGIN { printf "%.0f", (r - a) / 1e6 }') ms; first IPv4 answer $v4 ms, first IPv6 answer $v6 ms from asked$([ "$kind" = move ] && echo "; silence $gap4 and $gap6 ms")"
+    [ "$v6" != - ] || failed "turn $n $kind: no IPv6 answer from $(six "$4") within $within s (its kernel says: ${said:-nothing})"
+    [ "$v4" != - ] || failed "turn $n $kind: no IPv4 answer from 10.64.$third.$4 within $within s"
+}
+
+# A copy of disk DISK named NAME, ready; its id, and a line of its own in $state/made.
+copy_of() {
+    local disk
+    disk=$(json disk copy --name "$2" "$1" | jq -r '.id // empty')
+    [ -n "$disk" ] || return 1
+    echo "disk $disk" >>"$state/made"
+    "$vx" disk wait "$disk" >/dev/null || return 1
+    echo "$disk"
+}
+# Removes what the lines of $state/made that hold WORDS (ids) name, and forgets them.
+forget() {
+    local word kind
+    for word in "$@"; do
+        kind=$(awk -v id="$word" '$2 == id { print $1 }' "$state/made")
+        case "$kind" in
+        machine)
+            "$vx" machine stop "$word" --force --wait >/dev/null 2>&1
+            "$vx" machine remove "$word" >/dev/null 2>&1 || say "not removed: machine $word"
+            ;;
+        point) "$vx" point remove "$word" >/dev/null 2>&1 || say "not removed: point $word" ;;
+        disk) for _ in 1 2 3 4 5; do "$vx" disk remove "$word" >/dev/null 2>&1 && break; sleep 2; done ;;
+        esac
+        grep -v -w "$word" "$state/made" >"$state/made.left"
+        mv "$state/made.left" "$state/made"
+    done
+}
+cleanup() {
+    [ -n "${pings:-}" ] && kill "$pings" 2>/dev/null
+    [ "${JUDGE_KEEP:-0}" = 1 ] && { say "kept: $(tr '\n' ' ' <"$state/made")"; return; }
+    # shellcheck disable=SC2046
+    forget $(awk '$1 == "machine" { print $2 }' "$state/made") $(awk '$1 == "point" { print $2 }' "$state/made")
+    grep -q '^disk ' "$state/made" && sleep 3
+    # shellcheck disable=SC2046
+    forget $(awk '$1 == "disk" { print $2 }' "$state/made")
+    [ -n "${base:-}" ] && "$vx" disk remove "$base" >/dev/null 2>&1
+    [ -n "${network:-}" ] && for _ in 1 2 3 4 5 6; do "$vx" network remove "$network" >/dev/null 2>&1 && break; sleep 5; done
+}
+. "$here/alone.sh"
+alone_or_refuse ipv6-first "$vx" --json machine list
+trap cleanup EXIT
+
+[ "$turns" -le 99 ] || { say "JUDGE_N is at most 99: a turn's machines are 10.64.$third.N and 10.64.$third.(100+N)"; exit 2; }
+network=$(json network create --name first-net | jq -r '.id // empty')
+[ -n "$network" ] || { say "the network first-net is not made"; exit 2; }
+base=$(json disk from-image "$image" --name first-image | jq -r '.id // empty')
+[ -n "$base" ] || { say "the image disk is not made"; exit 2; }
+"$vx" disk wait "$base" >/dev/null || { say "the image disk is not ready"; exit 2; }
+
+# The machine that asks: kept for the whole run.
+disk=$(copy_of "$base" first-ping-disk) || { say "no disk for first-ping"; exit 2; }
+made=$(json machine create --name first-ping --on "$a" --memory 1G --net "eth0=$network:10.64.$third.250" --wait \
+    --command python3 --command=-c --command "$flows" --command=serve --command=7000 "$disk" 2>>"$state/exec.err")
+pinger_id=$(jq -r '.id // empty' <<<"$made" 2>/dev/null)
+[ -n "$pinger_id" ] || { say "first-ping is not made: $(tr '\n' ' ' <<<"$made" | cut -c1-300)"; exit 2; }
+echo "machine $pinger_id" >>"$state/made"
+prefix=${IPV6_PREFIX:-}
+for _ in $(seq 1 60); do
+    own=$(exec_in --timeout 20s "$pinger_id" -- python3 -c "$flows" self eth0 | tail -n 1)
+    [ -n "$(field "$own" '.global[0] // empty')" ] && break
+    sleep 0.5
+done
+[ -n "$prefix" ] || prefix=$(field "$own" '.global[0] // empty')
+[ -n "$prefix" ] || { say "first-ping has no IPv6 address and IPV6_PREFIX is not given: do the workers have a prefix? Its kernel says $own"; exit 2; }
+say "$label: $turns turns of$cases; machines 10.64.$third.x on $a; prefix $(field "$(python3 -I "$here/ipv6-flows.py" expect "$prefix" 10.64.0.2 10.64.0.1)" .prefix); first-ping $(field "$own" '.global[0] // "without an address"')"
+
+for n in $(seq 1 "$turns"); do
+    # fresh: always made, the other cases start from it; timed when asked for.
+    disk=$(copy_of "$base" "first-fresh-$n-disk") || { failed "turn $n: no disk for the fresh machine"; continue; }
+    before=$(workers)
+    offset
+    pinging "$n" first
+    asked=$(now)
+    made=$(json machine create --name "first-fresh-$n" --on "$a" --memory 1G --net "eth0=$network:10.64.$third.$n" --wait \
+        --command python3 --command=-c --command "$flows" --command=serve --command=7000 "$disk" 2>>"$state/exec.err")
+    returned=$(now)
+    id=$(jq -r '.id // empty' <<<"$made" 2>/dev/null)
+    if [ -z "$id" ]; then
+        failed "turn $n: the fresh machine is not made: $(tr '\n' ' ' <<<"$made" | cut -c1-200)"
+        kill "$pings" 2>/dev/null
+        forget "$disk"
+        continue
+    fi
+    echo "machine $id" >>"$state/made"
+    if [[ "$cases" == *" fresh "* ]]; then row fresh "$n" "$id" "$n"; else wait "$pings"; fi
+
+    if [[ "$cases" == *" fork "* ]]; then
+        # The point is captured as machines are: with their address no longer tried, and some seconds old.
+        for _ in $(seq 1 100); do
+            [ -n "$(field "$(exec_in --timeout 20s "$id" -- python3 -c "$flows" self eth0 | tail -n 1)" '.global[0] // empty')" ] && break
+            sleep 0.1
+        done
+        sleep "$settle"
+        point=$(json machine capture "$id" --name "first-point-$n" 2>>"$state/exec.err" | jq -r '.id // empty' 2>/dev/null)
+        if [ -z "$point" ] || ! "$vx" point wait "$point" >/dev/null; then
+            failed "turn $n: no point of the fresh machine"
+        else
+            echo "point $point" >>"$state/made"
+            boot=$(json point get "$point" | jq -r '.disks[]? | select(.name == "boot") | .disk' | head -1)
+            [ -n "$boot" ] || boot=$(json point get "$point" | jq -r '.. | strings | select(startswith("dsk_"))' | head -1)
+            if copy=$(copy_of "$boot" "first-fork-$n-disk"); then
+                before=$(workers)
+                offset
+                pinging "$((100 + n))" first
+                asked=$(now)
+                made=$(timeout "$wait_for" "$vx" --json machine create "$copy" --point "$point" --on "$a" --name "first-fork-$n" \
+                    --net "eth0=$network:10.64.$third.$((100 + n))" --wait 2>>"$state/exec.err")
+                returned=$(now)
+                fork=$(jq -r '.id // empty' <<<"$made" 2>/dev/null)
+                if [ -n "$fork" ]; then
+                    echo "machine $fork" >>"$state/made"
+                    row fork "$n" "$fork" "$((100 + n))"
+                    forget "$fork" "$copy"
+                else
+                    failed "turn $n: no machine from the point: $(tr '\n' ' ' <<<"$made" | cut -c1-200)"
+                    kill "$pings" 2>/dev/null
+                    forget "$copy"
+                fi
+            else
+                failed "turn $n: no copy of the point's boot disk"
+            fi
+            forget "$point"
+        fi
+    fi
+
+    if [[ "$cases" == *" move "* ]]; then
+        before=$(workers)
+        offset
+        pinging "$n" all
+        asked=$(now)
+        answer=$(timeout "$wait_for" "$vx" --json machine move "$id" --to "$b" --wait 2>&1)
+        returned=$(now)
+        [ "$(on_of "$id")" = "$b" ] || failed "turn $n: the move to $b is not done: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)"
+        row move "$n" "$id" "$n"
+    fi
+
+    if [[ "$cases" == *" wake "* ]]; then
+        if timeout "$wait_for" "$vx" machine hibernate "$id" --wait >/dev/null 2>&1; then
+            before=$(workers)
+            offset
+            pinging "$n" first
+            asked=$(now)
+            timeout "$wait_for" "$vx" machine wake "$id" --wait >/dev/null 2>&1 || failed "turn $n: the machine does not wake"
+            returned=$(now)
+            row wake "$n" "$id" "$n"
+        else
+            failed "turn $n: the machine is not hibernated"
+        fi
+    fi
+    [ "${JUDGE_KEEP:-0}" = 1 ] && [ "$n" = "$turns" ] || forget "$id" "$disk"
+done
+
+echo
+[ -s "$results" ] && python3 -I "$here/ipv6-flows.py" firsts "$results"
+echo "rows in $results; notes in $state (pings.CASE.N as first-ping wrote them, failures, exec.err); run began $began UTC"
+if [ -s "$state/failures" ]; then
+    echo "FAIL"
+    cat "$state/failures"
+    exit 1
+fi
+echo "PASS"
