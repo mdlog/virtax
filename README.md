@@ -15,7 +15,7 @@ An entry to the virtax holiday hackathon by team MDlog, built during the hackath
 
 or, where the workers' card sits on a link with a /64 of its own, `--ipv6-prefix <that /64> --ipv6-outside direct`. A new machine then has both addresses (`ip -6 addr` inside it), and `worker/try/ipv6-paths`, `ipv6-move-off` and `ipv6-first` judge a running cluster. [IPV6.md](IPV6.md#turning-it-on) has every argument and the installer's keys.
 
-**What is new.** Every commit after the tag `v0.1.27` on the branch `ipv6-machines`, and nothing else: the packet programs (`worker/ebpf/src/*6.rs`, `ndp.rs`), the worker's side (`worker/network/src/`, `worker/bin/src/`), the guest's init (`guest/init/src/nets/`), the installer's keys, the tests (`worker/network/tests/v6.rs` and others) and the proof scripts with what they wrote (`worker/try/ipv6-*`). The six IPv4 programs are instruction for instruction what the release builds.
+**What is new.** Every commit after the tag `v0.1.27` on the branch `ipv6-machines`, and nothing else ([those commits and their changes, on GitHub](https://github.com/boxd-sh/virtax/compare/v0.1.27...mdlog:virtax:ipv6-machines)): the packet programs (`worker/ebpf/src/*6.rs`, `ndp.rs`), the worker's side (`worker/network/src/`, `worker/bin/src/`), the guest's init (`guest/init/src/nets/`), the installer's keys, the tests (`worker/network/tests/v6.rs` and others) and the proof scripts with what they wrote (`worker/try/ipv6-*`). The six IPv4 programs are instruction for instruction what the release builds.
 
 ---
 
