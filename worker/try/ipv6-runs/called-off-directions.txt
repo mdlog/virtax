@@ -1,0 +1,101 @@
+asym-diag.py: the diag run, 120 moves done; n1's capture begins at 22:12:59, n2's at 21:59:00; the desktop's counter from 22:05:26
+moves whose hand-over SYN was not found in the giver's capture: to worker-1 31 (before n1's capture begins: 31), back 0
+
+== moves to worker-1 (giver n1), from n1's capture on: 29 moves (turns 32 to 60)
+rounds before the hold: 1 round(s) in 22 moves, 2 round(s) in 7 moves; bytes in them: median 2600960, least 2150400, most 3338240
+the last: carried_bytes median 335872, least 294912, most 983040; written_bytes median 0, least 0, most 114688; last_bytes median 319488, least 290816, most 667648
+held_ms median 23, least 19, most 47; the giver's took_us of the hand-over median 5853, least 4273, most 7250
+the hand-over's SYN: median 3.3, least 2.7, most 6.3 ms after 'held' (after 'asked': median 0.08, least 0.04, most 0.18); its SYN-ACK back at the giver after median 2.74, least 1.15, most 4.53 ms
+frames the giver sent towards the taker from 'held' to the SYN: median 107, least 30, most 240; bytes of TCP data in them: median 110615, least 5764, most 302377; data frames in the 0.5 ms before the SYN: median 85, least 15, most 143
+windows against the SYN (ms): frames the giver sent, per move | TCP data segments in all moves | of them sent again later (lost) | share lost | moves with one lost
+   -50 to  -10: median 1428, least 249, most 1864        |  35869 |   114 |  0.32 % | 2 of 29
+   -10 to   -2: median 66, least 15, most 143            |   1543 |     0 |  0.00 % | 0 of 29
+    -2 to   +0: median 97, least 18, most 227            |   2797 |    10 |  0.36 % | 1 of 29
+    +0 to   +2: median 91, least 12, most 205            |   2796 |    20 |  0.72 % | 6 of 29
+    +2 to  +10: median 100, least 29, most 305           |   2661 |     0 |  0.00 % | 0 of 29
+   +10 to  +50: median 61, least 28, most 120            |    997 |     0 |  0.00 % | 0 of 29
+TCP data the giver sent within 10 ms of the SYN, by port, per move: 7402 (control's stream): median 570, least 0, most 949; 7403 (workers' calls: the last): median 421350, least 280124, most 686282
+the desktop's drop counter around the SYN (29 moves in its time; lines placed to about +-25 ms):
+  the line's 50 ms end before the SYN (250 to 50 ms before it):                  towards the taker: in 3 moves, 115 frames; towards the giver: in 12 moves, 1958 frames
+  the line's 50 ms may hold the SYN (from 25 ms before it to 80 ms after):       towards the taker: in 9 moves, 144 frames; towards the giver: in 11 moves, 228 frames
+  after it (80 to 280 ms after the SYN):                                         towards the taker: in 0 moves, 0 frames; towards the giver: in 0 moves, 0 frames
+
+== moves back to worker-0 (giver n2), the same turns: 29 moves (turns 32 to 60)
+rounds before the hold: 2 round(s) in 27 moves, 3 round(s) in 2 moves; bytes in them: median 147808256, least 147443712, most 155951104
+the last: carried_bytes median 360448, least 303104, most 983040; written_bytes median 0, least 0, most 94208; last_bytes median 356352, least 299008, most 978944
+held_ms median 34, least 26, most 144; the giver's took_us of the hand-over median 4817, least 3368, most 12310
+the hand-over's SYN: median 3.7, least 3.2, most 5.9 ms after 'held' (after 'asked': median 0.06, least 0.05, most 0.11); its SYN-ACK back at the giver after median 1.97, least 0.46, most 2.73 ms
+frames the giver sent towards the taker from 'held' to the SYN: median 64, least 18, most 82; bytes of TCP data in them: median 44973, least 316, most 72537; data frames in the 0.5 ms before the SYN: median 38, least 0, most 56
+windows against the SYN (ms): frames the giver sent, per move | TCP data segments in all moves | of them sent again later (lost) | share lost | moves with one lost
+   -50 to  -10: median 817, least 651, most 868          |  23093 |   139 |  0.60 % | 8 of 29
+   -10 to   -2: median 79, least 29, most 105            |   1820 |     0 |  0.00 % | 0 of 29
+    -2 to   +0: median 52, least 5, most 69              |   1225 |     0 |  0.00 % | 0 of 29
+    +0 to   +2: median 45, least 28, most 78             |   1287 |     0 |  0.00 % | 0 of 29
+    +2 to  +10: median 154, least 124, most 184          |   4166 |    18 |  0.43 % | 2 of 29
+   +10 to  +50: median 117, least 31, most 474           |   4004 |     0 |  0.00 % | 0 of 29
+TCP data the giver sent within 10 ms of the SYN, by port, per move: 7403 (workers' calls: the last): median 381792, least 293805, most 455911
+the desktop's drop counter around the SYN (29 moves in its time; lines placed to about +-25 ms):
+  the line's 50 ms end before the SYN (250 to 50 ms before it):                  towards the taker: in 29 moves, 1813 frames; towards the giver: in 0 moves, 0 frames
+  the line's 50 ms may hold the SYN (from 25 ms before it to 80 ms after):       towards the taker: in 14 moves, 326 frames; towards the giver: in 0 moves, 0 frames
+  after it (80 to 280 ms after the SYN):                                         towards the taker: in 0 moves, 0 frames; towards the giver: in 0 moves, 0 frames
+
+== moves back to worker-0 (giver n2), all: 60 moves (turns 1 to 60)
+rounds before the hold: 1 round(s) in 2 moves, 2 round(s) in 54 moves, 3 round(s) in 4 moves; bytes in them: median 147812352, least 145534976, most 155951104
+the last: carried_bytes median 387072, least 299008, most 2048000; written_bytes median 0, least 0, most 126976; last_bytes median 360448, least 299008, most 2035712
+held_ms median 35, least 23, most 553; the giver's took_us of the hand-over median 4936, least 2305, most 13089
+the hand-over's SYN: median 3.8, least 3.2, most 23.8 ms after 'held' (after 'asked': median 0.08, least 0.05, most 0.50); its SYN-ACK back at the giver after median 1.79, least 0.27, most 4.44 ms
+frames the giver sent towards the taker from 'held' to the SYN: median 62, least 18, most 82; bytes of TCP data in them: median 42108, least 316, most 73820; data frames in the 0.5 ms before the SYN: median 36, least 0, most 56
+windows against the SYN (ms): frames the giver sent, per move | TCP data segments in all moves | of them sent again later (lost) | share lost | moves with one lost
+   -50 to  -10: median 814, least 216, most 2800         |  50360 |   469 |  0.93 % | 20 of 60
+   -10 to   -2: median 75, least 4, most 157             |   3173 |     0 |  0.00 % | 0 of 60
+    -2 to   +0: median 48, least 5, most 69              |   2472 |     0 |  0.00 % | 0 of 60
+    +0 to   +2: median 46, least 14, most 220            |   2845 |    31 |  1.09 % | 1 of 60
+    +2 to  +10: median 153, least 107, most 537          |   9119 |    18 |  0.20 % | 2 of 60
+   +10 to  +50: median 116, least 13, most 1032          |   8874 |     0 |  0.00 % | 0 of 60
+TCP data the giver sent within 10 ms of the SYN, by port, per move: 7402 (control's stream): median 0, least 0, most 127; 7403 (workers' calls: the last): median 372882, least 187095, most 1229260
+the desktop's drop counter around the SYN (46 moves in its time; lines placed to about +-25 ms):
+  the line's 50 ms end before the SYN (250 to 50 ms before it):                  towards the taker: in 45 moves, 3174 frames; towards the giver: in 0 moves, 0 frames
+  the line's 50 ms may hold the SYN (from 25 ms before it to 80 ms after):       towards the taker: in 14 moves, 326 frames; towards the giver: in 0 moves, 0 frames
+  after it (80 to 280 ms after the SYN):                                         towards the taker: in 0 moves, 0 frames; towards the giver: in 0 moves, 0 frames
+
+== moves to worker-1 as the taker n2 saw them (n2's capture, the whole run): frames that came in around the hand-over's SYN and the holes in them
+turns 1 to 15 (desktop load: median 16): 15 moves; data frames that came in in the 0.5 ms before the SYN: median 26, least 1, most 32
+   -50 to  -10: frames in, per move: median 538, least 14, most 1078      | data segments in   7390 | dropped on the way (holes)     0 | share  0.00 % | moves with a hole: 0 of 15
+   -10 to   -2: frames in, per move: median 32, least 3, most 129         | data segments in    340 | dropped on the way (holes)     0 | share  0.00 % | moves with a hole: 0 of 15
+    -2 to   +0: frames in, per move: median 60, least 10, most 89         | data segments in    771 | dropped on the way (holes)     0 | share  0.00 % | moves with a hole: 0 of 15
+    +0 to   +2: frames in, per move: median 51, least 10, most 92         | data segments in    724 | dropped on the way (holes)     0 | share  0.00 % | moves with a hole: 0 of 15
+    +2 to  +10: frames in, per move: median 52, least 18, most 205        | data segments in    774 | dropped on the way (holes)     6 | share  0.77 % | moves with a hole: 1 of 15
+   +10 to  +50: frames in, per move: median 58, least 9, most 97          | data segments in    437 | dropped on the way (holes)     0 | share  0.00 % | moves with a hole: 0 of 15
+  holes within 2 ms of the SYN (turn: ms against the SYN's arrival): none
+turns 16 to 30 (median 11): 15 moves; data frames that came in in the 0.5 ms before the SYN: median 26, least 4, most 43
+   -50 to  -10: frames in, per move: median 502, least 158, most 801      | data segments in   6853 | dropped on the way (holes)     0 | share  0.00 % | moves with a hole: 0 of 15
+   -10 to   -2: frames in, per move: median 36, least 7, most 78          | data segments in    404 | dropped on the way (holes)     0 | share  0.00 % | moves with a hole: 0 of 15
+    -2 to   +0: frames in, per move: median 51, least 8, most 92          | data segments in    784 | dropped on the way (holes)     0 | share  0.00 % | moves with a hole: 0 of 15
+    +0 to   +2: frames in, per move: median 54, least 34, most 80         | data segments in    813 | dropped on the way (holes)    77 | share  8.65 % | moves with a hole: 6 of 15
+    +2 to  +10: frames in, per move: median 50, least 24, most 101        | data segments in    675 | dropped on the way (holes)     9 | share  1.32 % | moves with a hole: 1 of 15
+   +10 to  +50: frames in, per move: median 59, least 15, most 73         | data segments in    490 | dropped on the way (holes)    34 | share  6.49 % | moves with a hole: 4 of 15
+  holes within 2 ms of the SYN (turn: ms against the SYN's arrival): turn 18: +0.33, +0.53; turn 19: +0.72, +0.93; turn 23: +1.29, +1.29; turn 26: +0.87; turn 27: +0.41, +1.52; turn 29: +0.71, +1.05
+turns 31 to 60 (median 3.5): 30 moves; data frames that came in in the 0.5 ms before the SYN: median 28, least 8, most 39
+   -50 to  -10: frames in, per move: median 678, least 83, most 911       | data segments in  17750 | dropped on the way (holes)   110 | share  0.62 % | moves with a hole: 2 of 30
+   -10 to   -2: frames in, per move: median 42, least 15, most 76         | data segments in    859 | dropped on the way (holes)     3 | share  0.35 % | moves with a hole: 1 of 30
+    -2 to   +0: frames in, per move: median 62, least 11, most 127        | data segments in   1713 | dropped on the way (holes)     4 | share  0.23 % | moves with a hole: 1 of 30
+    +0 to   +2: frames in, per move: median 54, least 9, most 107         | data segments in   1658 | dropped on the way (holes)    17 | share  1.01 % | moves with a hole: 5 of 30
+    +2 to  +10: frames in, per move: median 52, least 29, most 147        | data segments in   1321 | dropped on the way (holes)     0 | share  0.00 % | moves with a hole: 0 of 30
+   +10 to  +50: frames in, per move: median 61, least 28, most 89         | data segments in    966 | dropped on the way (holes)     6 | share  0.62 % | moves with a hole: 2 of 30
+  holes within 2 ms of the SYN (turn: ms against the SYN's arrival): turn 39: +1.49; turn 40: +0.93; turn 41: +0.78, +0.96; turn 43: -0.12, +0.02; turn 57: +0.99
+all turns: 60 moves; data frames that came in in the 0.5 ms before the SYN: median 28, least 1, most 43
+   -50 to  -10: frames in, per move: median 606, least 14, most 1078      | data segments in  31993 | dropped on the way (holes)   110 | share  0.34 % | moves with a hole: 2 of 60
+   -10 to   -2: frames in, per move: median 38, least 3, most 129         | data segments in   1603 | dropped on the way (holes)     3 | share  0.19 % | moves with a hole: 1 of 60
+    -2 to   +0: frames in, per move: median 58, least 8, most 127         | data segments in   3268 | dropped on the way (holes)     4 | share  0.12 % | moves with a hole: 1 of 60
+    +0 to   +2: frames in, per move: median 52, least 9, most 107         | data segments in   3195 | dropped on the way (holes)    94 | share  2.86 % | moves with a hole: 11 of 60
+    +2 to  +10: frames in, per move: median 52, least 18, most 205        | data segments in   2770 | dropped on the way (holes)    15 | share  0.54 % | moves with a hole: 2 of 60
+   +10 to  +50: frames in, per move: median 60, least 9, most 97          | data segments in   1893 | dropped on the way (holes)    40 | share  2.07 % | moves with a hole: 6 of 60
+  holes within 2 ms of the SYN (turn: ms against the SYN's arrival): turn 18: +0.33, +0.53; turn 19: +0.72, +0.93; turn 23: +1.29, +1.29; turn 26: +0.87; turn 27: +0.41, +1.52; turn 29: +0.71, +1.05; turn 39: +1.49; turn 40: +0.93; turn 41: +0.78, +0.96; turn 43: -0.12, +0.02; turn 57: +0.99
+
+== moves back to worker-0: the giver's segments sent again later, within 2 ms of its hand-over SYN (turn: ms against the SYN)
+turns 1 to 15: 15 moves; with a lost segment within 2 ms of the SYN: 1 (turn 1: +0.79, +1.07, +1.07, +1.07, +1.07, +1.07 ... (31))
+turns 16 to 30: 15 moves; with a lost segment within 2 ms of the SYN: 0
+turns 31 to 60: 30 moves; with a lost segment within 2 ms of the SYN: 0
+
+== moves to worker-1 from n1's capture on: the giver's segments sent again later, within 2 ms of its hand-over SYN
+29 moves; with a lost segment within 2 ms of the SYN: 7 (turn 38: +0.33, +0.33; turn 39: +0.78; turn 40: +0.41, +0.41; turn 41: +0.47, +0.69, +0.70, +0.70; turn 43: -0.09, -0.08, -0.08, -0.08, -0.08, -0.08 ... (10); turn 51: +0.42, +0.42, +0.42, +0.43, +0.43, +0.43 ... (7); turn 57: +0.54, +0.54, +0.54, +0.54)
